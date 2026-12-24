@@ -1,7 +1,7 @@
 # Guardian Heroes (XBLA) recompilation
 
 Static recompilation of **Guardian Heroes** (2011, Xbox 360 Live Arcade, Treasure/Sega, title ID `58410B2B`)
-for **Nintendo Switch** and **PC (Linux)**. It uses the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.10.0.
+for **Nintendo Switch** and **PC (Linux and Windows)**. It uses the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) v0.10.0.
 
 **This project contains no game data.** You need your own copy of the game. The release files hold only the
 recompiled program and the renderer. They do not hold the game's graphics, sound or music.
@@ -24,6 +24,9 @@ You need the XBLA package of the full game (a file with the `LIVE` or `CON` head
 ```
 python3 -I tools/stfs_extract.py "Guardian Heroes.bin" game/
 ```
+
+On Windows, install Python 3 and write `py -3` instead of `python3`. The script needs no other packages.
+On a console's drive the package has a long name without an extension, in the folder `58410B2B\000D0000`.
 
 The `game/` folder must hold `default.xex` and the `media/` folder.
 The recompiled code matches the retail `default.xex` of the 2011 release only (3,178,496 bytes).
