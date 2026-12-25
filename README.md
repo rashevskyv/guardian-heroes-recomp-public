@@ -13,6 +13,7 @@ recompiled program and the renderer. They do not hold the game's graphics, sound
 | Nintendo Switch | deko3d | Plays at 60 fps on hardware, with sound (libnx audout). Both graphics modes (Remix and Original) work. |
 | Linux x86-64 | Vulkan | Plays. Keyboard and gamepad. In-game settings window. Sound uses SDL audio (not yet checked by ear). |
 | Windows x86-64 | Vulkan | Plays (title and story checked, keyboard works). Build: MSVC headers and libraries with clang. Gamepad not yet checked on Windows. |
+| Android 11+ arm64 | Vulkan | Builds. Not yet run on a phone. Touch pad and gamepad. |
 
 Known gaps: Xbox Live features, the avatar items, and the camera are not supported. Sprite replacement (mods) works on Switch only
 (see "Sprite mods" below). Switch applet mode (launch from the album) is not tested.
@@ -194,6 +195,21 @@ The option `menu_open = start_back | hold_back | esc` selects how the gamepad op
 
 The keys, the settings window and `gh.toml` work as on Linux.
 
+## Android
+
+You need a 64-bit ARM device with Android 11 or newer and Vulkan 1.1. The GPU driver must also have the Vulkan features
+`independentBlend`, `fragmentStoresAndAtomics` and `vertexPipelineStoresAndAtomics`. Without one of them the game closes at
+the start; the newest file in `/sdcard/GuardianHeroes/logs/` names it. Systems with 16 KB memory pages are not supported.
+
+1. Install the APK, open **Guardian Heroes** and press **Allow all files access**.
+2. Copy your `game/` folder to `GuardianHeroes/game/` in the shared storage (`/sdcard/GuardianHeroes/game/default.xex`
+   and `/sdcard/GuardianHeroes/game/media/`). The start screen shows what it finds.
+3. Press **Start**.
+
+The screen shows a full pad. It hides while a gamepad is connected; a touch shows it again. **Start and Back together** open
+the settings window. The phone's own Back, pressed twice, quits the game. The settings, saves and logs are in
+`/sdcard/GuardianHeroes/`; an uninstall does not delete them.
+
 ## Build it yourself
 
 The build uses the ReXGlue SDK v0.10.0 plus small edits. Order of work:
@@ -203,6 +219,8 @@ The build uses the ReXGlue SDK v0.10.0 plus small edits. Order of work:
    and is **not** part of this repository.
 3. Linux: `tools/wsl-linux.sh` (WSL or Linux, clang 20). Windows: `tools/win-msvc-build.cmd` (VS 2022 Build Tools for the headers and libraries, clang with the MSVC target; Vulkan only).
    Switch: `switch/build.sh` (devkitPro with devkitA64, deko3d, uam).
+   Android: `android/build.sh` (NDK r27c, platform 34, build-tools 34, JDK 17, no Gradle; it also needs the CLI of the Linux
+   build). It runs `patches/sdk-edits-android.py` after the two scripts above and makes a debug signing key on the first run.
 
 `docs/` holds design notes.
 

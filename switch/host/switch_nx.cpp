@@ -642,6 +642,9 @@ extern "C" void rex_nx_thread_name(void* pthread, const char* name) {
 }
 
 extern "C" void userAppExit(void) {
+    static bool done = false;  // rex_nx_quick_exit runs it before libnx's exit does
+    if (done) return;
+    done = true;
     sampler_running = false;
     threadWaitForExit(&sampler_thread);
     threadClose(&sampler_thread);
@@ -651,6 +654,27 @@ extern "C" void userAppExit(void) {
     restore_clocks();
     std::fflush(stdout);
     fsync(fileno(stdout));
+}
+
+// The way out (the game's Exit, HOME -> Close), from hcu-switch 8703eba and 613eed9. A bare svcExitProcess (0.118) ends a
+// title-takeover application without the applet's Exit, and the system shows "the software was closed because an error
+// occurred" (seen on the console with HCU 0.250 and cvhd 0.272). libnx sends ISelfController::Exit only as an NSO, so it
+// is sent here. After it this thread sleeps until the system ends the process, as libnx's _appletExitProcess does: an
+// NRO's __libnx_exit returns to hbloader, which unmaps the NRO, and that aborted with live threads (2347-0024, HCU 0.400).
+// No printf after the pause: a paused thread may hold the stdout lock.
+extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why) {
+    std::printf("[nx] exit: %s: the other threads are paused, then the applet's Exit\n", why);
+    userAppExit();
+    const Handle self = threadGetCurHandle();
+    mutexLock(&nx_threads_lock);
+    for (NxThread& t : nx_threads)
+        if (t.thread && t.handle != self) svcSetThreadActivity(t.handle, ThreadActivity_Paused);
+    mutexUnlock(&nx_threads_lock);
+    const AppletType type = appletGetAppletType();
+    if ((type == AppletType_Application || type == AppletType_SystemApplication) &&
+        R_SUCCEEDED(serviceDispatch(appletGetServiceSession_SelfController(), 0)))  // ISelfController::Exit
+        for (;;) svcSleepThread(1'000'000'000);
+    __libnx_exit(0);
 }
 
 // libnx gives a thread made without a stack size only 128 KB (every std::thread). The linker

@@ -45,6 +45,16 @@ if(NINTENDO_SWITCH)
     set_target_properties(rex::rexglue PROPERTIES IMPORTED_LOCATION "${REXGLUE_HOST_CLI}")
 endif()
 
+if(ANDROID)
+    # Android arm64 (android/build.sh; the SDK side is patches/sdk-edits-android.py). bionic has no
+    # ucontext: the Switch port's fiber is plain AArch64 and is used as it is.
+    set(REXGLUE_ANDROID_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/switch/host/fiber_nx.cpp")
+    # As on the Switch: the codegen build step runs the host-built CLI.
+    set(REXGLUE_HOST_CLI "${REXSDK_DIR}/out/linux-amd64/Release/rexglue" CACHE FILEPATH "Host rexglue CLI")
+    add_executable(rex::rexglue IMPORTED GLOBAL)
+    set_target_properties(rex::rexglue PROPERTIES IMPORTED_LOCATION "${REXGLUE_HOST_CLI}")
+endif()
+
 # GPU backends from this tree, compiled into the SDK's GPU plugin (switch/sdk-edits.py adds the hook):
 # the trace backend (--gpu_backend=trace: the command processor runs, every draw's state is logged,
 # nothing is drawn) on every platform; the deko3d renderer on the Switch (docs/native-renderer-plan.md).
@@ -71,6 +81,10 @@ endif()
 
 if(WIN32)
     add_executable(gh WIN32 ${GH_SOURCES})
+elseif(ANDROID)
+    # libmain.so, loaded by SDL's activity (android/java).
+    add_library(gh SHARED ${GH_SOURCES} android/touch_input_driver.cpp)
+    set_target_properties(gh PROPERTIES OUTPUT_NAME main)
 else()
     add_executable(gh ${GH_SOURCES})
 endif()

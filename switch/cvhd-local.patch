@@ -1,16 +1,17 @@
 diff --git b/src/gpu/deko3d_backend.cpp a/src/gpu/deko3d_backend.cpp
-index c344196..ee47555 100644
+index c344196..5b2225f 100644
 --- b/src/gpu/deko3d_backend.cpp
 +++ a/src/gpu/deko3d_backend.cpp
-@@ -39,6 +39,7 @@
+@@ -39,6 +39,8 @@
  #include <rex/string/buffer.h>
  #include <rex/system/gpu_plugin.h>
  
++#include "tile_pitch.h"
 +#include "../sprite_mod.h"  // gh: sprite replacement
  #include "ucode_hash.h"
  
  // Where the DKSH shaders are (tools/xenos2glsl.py + uam, staged by switch/build.sh): a game sets it
-@@ -51,6 +52,9 @@ REXCVAR_DEFINE_STRING(deko3d_shader_dir, "sdmc:/switch/gh/shaders/", "GPU",
+@@ -51,6 +53,9 @@ REXCVAR_DEFINE_STRING(deko3d_shader_dir, "sdmc:/switch/gh/shaders/", "GPU",
  // Xenos rectangle lists (3 vertices, the 4th = v1 + v2 - v0): by default through the geometry shader
  // the translator writes next to each vertex shader; the hardware fill-rectangle mode (NV_fill_rectangle,
  // the same semantics) is an option for the console: Eden ignores that mode (one triangle is drawn).
@@ -20,7 +21,53 @@ index c344196..ee47555 100644
  REXCVAR_DEFINE_BOOL(deko3d_fill_rectangle, false, "GPU",
                      "deko3d backend: draw rectangle lists with the hardware fill-rectangle mode instead of a geometry shader")
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-@@ -132,11 +136,14 @@ struct HostImage {
+@@ -60,6 +65,9 @@ REXCVAR_DEFINE_BOOL(deko3d_fill_rectangle, false, "GPU",
+ // (file reads). This backend is their only consumer (there is no SharedMemory here).
+ extern "C" volatile uint8_t rex_nx_dirty[0x20000];
+ extern "C" volatile uint8_t rex_nx_dirty_coarse[0x200];
++// gh: the [dk] perf line. Counted by the SDK's command processor (sdk-edits.py: WAIT_REG_MEM time by kind), by the
++// guest's GPU poll hook (cheats.cpp) and by the 4P hooks (story4p.cpp); defined in switch_nx.cpp.
++extern "C" volatile uint64_t rex_nx_wait_kind_ns[4], rex_nx_guest_poll_ticks, rex_nx_hook_calls;
+ 
+ namespace rex::graphics::deko {
+ 
+@@ -74,11 +82,15 @@ constexpr uint32_t kStagingBytes = 24u << 20;    // texture uploads of one frame
+ constexpr uint32_t kImagePoolBytes = 448u << 20;
+ constexpr uint32_t kCodePoolBytes = 4u << 20;
+ constexpr uint32_t kMaxImageDescriptors = 512;
+-constexpr uint32_t kSamplerCount = 16;  // min filter x mag filter x wrap x x wrap y
++constexpr uint32_t kSamplerCount = 64;  // min filter x mag filter x wrap x (clamp, repeat, mirror) x wrap y
+ constexpr uint32_t kPresentWidth = 1280;
+ constexpr uint32_t kPresentHeight = 720;
+ constexpr uint32_t kEdramTiles = 2048;  // 10 MB of 5120-byte tiles (80 x 16 x 32 bit)
+ constexpr uint32_t kMaxTargetHeight = 1088;
++// gh: a sampler wrap code (0 clamp, 1 repeat, 2 mirrored repeat) of a fetch constant clamp mode: the forest stage backgrounds use
++// mirrored repeat and streaked horizontally when it was a clamp.
++constexpr uint32_t WrapCodeOf(xenos::ClampMode m) { return m == xenos::ClampMode::kRepeat ? 1 : m == xenos::ClampMode::kMirroredRepeat ? 2 : 0; }
++constexpr DkWrapMode WrapOf(uint32_t code) { return code == 1 ? DkWrapMode_Repeat : code == 2 ? DkWrapMode_MirroredRepeat : DkWrapMode_ClampToEdge; }
+ 
+ void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+ void Log(const char* fmt, ...) {
+@@ -88,9 +100,17 @@ void Log(const char* fmt, ...) {
+   std::vprintf(fmt, ap);
+   std::printf("\n");
+   va_end(ap);
+-  std::fflush(stdout);
++  // gh: no flush here. Each flush is a write to the SD card on the command processor's thread; the fights of 0.111
++  // wrote 35-45 lines a second. switch_nx.cpp flushes the log twice a second and in the crash handler.
+ }
+ 
++// gh: per-second profile ([dk] perf): adds the time of its scope to a counter.
++struct Tick {
++  uint64_t& sum;
++  uint64_t t0 = armGetSystemTick();
++  ~Tick() { sum += armGetSystemTick() - t0; }
++};
++
+ void DebugCallback(void*, const char* context, DkResult result, const char* message) {
+   Log("deko3d %s: result %d: %s", context ? context : "?", int(result), message ? message : "");
+ }
+@@ -132,11 +152,19 @@ struct HostImage {
    DkImageFormat format = DkImageFormat_RGBA8_Unorm;
    uint32_t width = 0, height = 0;
    bool is_depth = false;
@@ -29,13 +76,18 @@ index c344196..ee47555 100644
    bool from_resolve = false;  // host-native channels: the fetch swizzle is not applied
    uint32_t content_serial = 0;  // the draw serial when the contents were set (upload or resolve); 0 = never
    uint32_t checked_serial = 0;  // the draw serial of the last dirty-page check
++  uint64_t content_hash = 0;    // gh: textures of 4 KB or less (palettes): the hash of the guest bytes at the upload
    uint32_t guest_base = 0;    // textures and resolve destinations
    uint32_t edram_base = 0, edram_pitch = 0;  // render targets
 +  ::gh::ModSprite* mod = nullptr;  // gh: the replacement for this texture's contents (8 bit sprite or true-colour), if a mod folder has one
++  // gh: what the upload looked up, so a mod switched in the menu takes effect on the next draw (no new upload needed).
++  uint8_t mod_kind = 0;    // 0 no lookup, 1 sprite store, 2 texture store
++  uint64_t mod_hash = 0;
++  int mod_epoch = 0;       // rex_nx_mod_epoch at the lookup
  };
  
  class DkShaderObj : public Shader {
-@@ -166,6 +173,7 @@ struct SysConstants {
+@@ -166,6 +194,7 @@ struct SysConstants {
    float ndc_offset[4];
    float alpha[4];
    uint32_t bools[8];
@@ -43,7 +95,7 @@ index c344196..ee47555 100644
  };
  
  DkCompareOp CompareOp(xenos::CompareFunction f) { return DkCompareOp(uint32_t(f)); }
-@@ -285,6 +293,297 @@ DkImageSwizzle SwizzleOf(uint32_t s) {
+@@ -285,6 +314,364 @@ DkImageSwizzle SwizzleOf(uint32_t s) {
    }
  }
  
@@ -105,7 +157,7 @@ index c344196..ee47555 100644
 +static bool SwapAtlasGlyphs(uint8_t* atlas) {
 +  for (int i = 0; i < 4; i++)
 +    if (!AtlasCellIs(atlas, i)) return false;
-+  for (int pair = 0; pair < 2; pair++) {
++  for (int pair = 1; pair < 2; pair++) {  // X<->Y only: Switch A/B now map to the Xbox A/B by name, so A and B keep their cells
 +    const GlyphCell a = kAtlasGlyph[pair * 2], b = kAtlasGlyph[pair * 2 + 1];
 +    for (uint32_t y = 0; y < kGlyphH; y++) {
 +      uint8_t* ra = atlas + (size_t(a.y + y) * kAtlasW + a.x) * 2;
@@ -118,7 +170,7 @@ index c344196..ee47555 100644
 +
 +// Replaces the green A disc of the title's "PRESS A BUTTON" (staged k_8_8_8_8, bytes B G R A, 288x96, disc at
 +// 126..148 x 36..58) by the red B icon read from the original atlas data `atlas` (the B cell, not swapped yet).
-+static bool ReplaceTitleGlyph(uint8_t* tex, const uint8_t* atlas) {
++[[maybe_unused]] static bool ReplaceTitleGlyph(uint8_t* tex, const uint8_t* atlas) {
 +  constexpr int cx = 137, cy = 47, radius = 13, w = 288;
 +  uint32_t green = 0;
 +  for (int y = cy - 11; y <= cy + 11; y++)
@@ -248,14 +300,28 @@ index c344196..ee47555 100644
 +
 +constexpr uint32_t kOverlayW = 512, kOverlayH = 20, kOverlayScale = 2;
 +// The settings menu (Start+Back, see switch/host/input/nx_input_driver.cpp): a 256x214 panel, 9 lines.
-+constexpr uint32_t kMenuW = 256, kMenuH = 214;
++constexpr uint32_t kMenuW = 400, kMenuH = 296;  // 32 characters a line; 9 list lines (the main page: 11, no description), 3 description lines, the key line
++constexpr int kMenuCols = 32;
 +extern "C" volatile int rex_nx_menu_open;
 +extern "C" volatile int rex_nx_menu_cursor;
++extern "C" volatile int rex_nx_menu_page;  // 0 main, 1 cheats, 2 mods
++extern "C" const char* rex_nx_mod_description(int i);
++extern "C" const char* rex_nx_mod_info(int i);
++extern "C" volatile int rex_nx_mod_epoch;
++extern "C" int rex_nx_mod_count(void);
++extern "C" const char* rex_nx_mod_name(int i);
++extern "C" int rex_nx_mod_on(int i);
++extern "C" int rex_nx_register_mod(const char* id, const char* name, const char* description, const char* info);
 +extern "C" volatile int rex_nx_show_fps;
 +extern "C" volatile int rex_nx_sound;
++extern "C" volatile int rex_nx_controls_alt;  // the menu: 1 = the alternative control scheme (controls=alt)
++extern "C" volatile int rex_nx_frame_skip;   // the menu: 1 = draw every second guest frame (fps_cap=30)
++extern "C" volatile int rex_nx_hatching;     // the menu: 0 = no pencil hatching (PS CE23671D gets an empty mask)
 +extern "C" volatile int rex_nx_overlay;
 +extern "C" volatile int rex_nx_cheat_invincible, rex_nx_cheat_mp, rex_nx_cheat_continues, rex_nx_cheat_attributes;
 +extern "C" void rex_nx_load_settings(void);
++extern "C" volatile int rex_nx_start_level;
++extern "C" const char* rex_nx_level_name(int n);
 +
 +struct Glyph {
 +  char ch;
@@ -283,10 +349,12 @@ index c344196..ee47555 100644
 +    {'f', {6, 9, 8, 28, 8, 8, 8}},
 +    {'G', {14, 17, 16, 23, 17, 17, 15}},
 +    {'H', {17, 17, 17, 31, 17, 17, 17}},
++    {'h', {16, 16, 22, 25, 17, 17, 17}},
++    {'-', {0, 0, 0, 31, 0, 0, 0}},
 +    {'v', {0, 0, 17, 17, 17, 10, 4}},
 +    {'p', {0, 0, 30, 17, 30, 16, 16}},
 +    {'s', {0, 0, 15, 16, 14, 1, 30}},
-+    {'g', {0, 15, 17, 17, 15, 1, 14}},
++    {'g', {0, 0, 15, 17, 17, 15, 1}},
 +    {'i', {4, 0, 12, 4, 4, 4, 14}},
 +    {'k', {16, 16, 18, 20, 24, 20, 18}},
 +    {'l', {12, 4, 4, 4, 4, 4, 14}},
@@ -300,7 +368,58 @@ index c344196..ee47555 100644
 +    {'y', {0, 0, 17, 17, 15, 1, 14}},
 +    {'>', {8, 4, 2, 1, 2, 4, 8}},
 +    {':', {0, 12, 12, 0, 12, 12, 0}},
++    {'j', {2, 0, 6, 2, 2, 18, 12}},
++    {'q', {0, 0, 13, 19, 15, 1, 1}},
++    {'w', {0, 0, 17, 17, 21, 21, 10}},
++    {'z', {0, 0, 31, 2, 4, 8, 31}},
++    {'_', {0, 0, 0, 0, 0, 0, 31}},
++    {'?', {14, 17, 1, 2, 4, 0, 4}},
++    {'!', {4, 4, 4, 4, 4, 0, 4}},
++    {',', {0, 0, 0, 0, 12, 4, 8}},
++    {'\'', {4, 4, 0, 0, 0, 0, 0}},
++    {'(', {2, 4, 8, 8, 8, 4, 2}},
++    {')', {8, 4, 2, 2, 2, 4, 8}},
++    {'/', {1, 1, 2, 4, 8, 16, 16}},
++    {'&', {12, 18, 20, 8, 21, 18, 13}},
 +};
++
++// Menu text of a mod: what the font can draw. One '?' for every other character (a UTF-8 letter counts once).
++static std::string MenuPlain(const char* text) {
++  std::string out;
++  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; p++) {
++    if ((*p & 0xC0) == 0x80) continue;  // the tail of a UTF-8 character
++    char ch = char(*p);
++    if (ch >= 'A' && ch <= 'Z' && ch != 'G' && ch != 'H') ch = char(ch - 'A' + 'a');
++    bool known = ch == ' ';
++    for (const Glyph& g : kGlyphs) known |= g.ch == ch;
++    out += known ? ch : '?';
++  }
++  return out;
++}
++
++// Splits text into lines of at most `cols` characters at spaces (a longer word is cut). At most `max_lines`; text
++// that does not fit ends with "..".
++static std::vector<std::string> MenuWrap(const std::string& text, size_t cols, size_t max_lines) {
++  std::vector<std::string> lines;
++  size_t pos = 0;
++  while (pos < text.size() && lines.size() < max_lines) {
++    while (pos < text.size() && text[pos] == ' ') pos++;
++    size_t len = std::min(cols, text.size() - pos);
++    if (pos + len < text.size()) {
++      const size_t sp = text.rfind(' ', pos + len);
++      if (sp != std::string::npos && sp > pos) len = sp - pos;
++    }
++    if (len) lines.push_back(text.substr(pos, len));
++    pos += len;
++  }
++  while (pos < text.size() && text[pos] == ' ') pos++;
++  if (pos < text.size() && !lines.empty()) {
++    std::string& last = lines.back();
++    if (last.size() > cols - 2) last.resize(cols - 2);
++    last += "..";
++  }
++  return lines;
++}
 +
 +// Draws `text` into px (width w) at (x0, y0) in white, 5x7 glyphs at scale 2.
 +static void DrawText(uint32_t* px, uint32_t w, uint32_t x0, uint32_t y0, const char* text) {
@@ -341,7 +460,29 @@ index c344196..ee47555 100644
  class Deko3dCommandProcessor : public CommandProcessor {
   public:
    using CommandProcessor::CommandProcessor;
-@@ -353,8 +652,21 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -322,16 +709,16 @@ class Deko3dCommandProcessor : public CommandProcessor {
+       f.desc_offset = i * kMaxImageDescriptors * sizeof(DkImageDescriptor);
+     }
+     sampler_desc_offset_ = kFrames * kMaxImageDescriptors * sizeof(DkImageDescriptor);
+-    // Samplers: min filter (bit 3) x mag filter (bit 2) x wrap x (bit 1) x wrap y (bit 0); the text
++    // Samplers: min filter (bit 5) x mag filter (bit 4) x wrap x (bits 3-2) x wrap y (bits 1-0), wrap 0 clamp, 1 repeat, 2 mirrored repeat; the text
+     // lost thin strokes when its minification took the nearest magnification filter.
+     for (uint32_t i = 0; i < kSamplerCount; i++) {
+       DkSampler s;
+       dkSamplerDefaults(&s);
+-      s.minFilter = (i & 8) ? DkFilter_Linear : DkFilter_Nearest;
+-      s.magFilter = (i & 4) ? DkFilter_Linear : DkFilter_Nearest;
++      s.minFilter = (i & 32) ? DkFilter_Linear : DkFilter_Nearest;
++      s.magFilter = (i & 16) ? DkFilter_Linear : DkFilter_Nearest;
+       s.mipFilter = DkMipFilter_None;
+-      s.wrapMode[0] = (i & 2) ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
+-      s.wrapMode[1] = (i & 1) ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
++      s.wrapMode[0] = WrapOf((i >> 2) & 3);
++      s.wrapMode[1] = WrapOf(i & 3);
+       s.wrapMode[2] = DkWrapMode_ClampToEdge;
+       DkSamplerDescriptor sd;
+       dkSamplerDescriptorInitialize(&sd, &s);
+@@ -353,8 +740,61 @@ class Deko3dCommandProcessor : public CommandProcessor {
      if (shader_dir_.empty() || shader_dir_.back() != '/') shader_dir_ += '/';
      size_t cut = shader_dir_.size() >= 2 ? shader_dir_.rfind('/', shader_dir_.size() - 2) : std::string::npos;
      std::string debug_dir = cut == std::string::npos ? "" : shader_dir_.substr(0, cut + 1);
@@ -349,26 +490,99 @@ index c344196..ee47555 100644
      present_target_ = access((debug_dir + "dk_present_rt").c_str(), F_OK) == 0;
      dump_images_ = access((debug_dir + "dk_dump").c_str(), F_OK) == 0;  // readback dumps stall the GPU: debug only
 +    dump_tex_ = access((debug_dir + "dk_dump_tex").c_str(), F_OK) == 0;
++    // gh: the per-draw log lines (each shader pair, texture and texture set once) and the sprite diagnostics cost
++    // string keys and set lookups in every draw: only with this marker.
++    draw_diag_ = access((debug_dir + "dk_diag").c_str(), F_OK) == 0;
 +    {
-+      // gh: sprite replacement, sdmc:/switch/gh/mods/sprites/<name>__<id>.png (src/sprite_mod.h)
-+      const size_t n = sprite_mod_.Init(debug_dir + "mods/sprites/");
-+      sprite_mod_on_ = n > 0;
-+      Log("sprite mod: %zu replacement file(s) in %smods/sprites/", n, debug_dir.c_str());
-+      // gh: true-colour textures (portraits), sdmc:/switch/gh/mods/textures/<name>__<id>.png, drawn as RGBA
-+      const size_t t = texture_mod_.Init(debug_dir + "mods/textures/", true);
-+      texture_mod_on_ = t > 0;
-+      Log("texture mod: %zu replacement file(s) in %smods/textures/", t, debug_dir.c_str());
++      // gh: data mods (src/sprite_mod.h, docs/SPRITE-REPLACEMENT.md): sdmc:/switch/gh/mods/<id>/ with a mod.toml and
++      // sprites/<name>__<id>.png (8 bit sprites) and/or textures/<name>__<id>.png (true-colour, drawn as RGBA). The
++      // flat folders mods/sprites/ and mods/textures/ of older versions are the mods legacy-sprites and legacy-textures.
++      sprite_mod_.Reset(false);
++      texture_mod_.Reset(true);
++      std::vector<std::string> notes;
++      const std::vector<::gh::ModInfo> mods = ::gh::ScanMods(debug_dir + "mods/", &notes);
++      for (const std::string& t : notes) Log("mods: %s", t.c_str());
++      std::vector<std::string> ids;
++      for (const ::gh::ModInfo& m : mods) {
++        std::string info = m.version.empty() ? "" : "v" + m.version;
++        if (!m.author.empty()) info += (info.empty() ? "by " : " by ") + m.author;
++        const int n = rex_nx_register_mod(m.id.c_str(), m.name.c_str(), m.description.c_str(), info.c_str());
++        if (n < 0) { Log("mods: %s is not loaded (more than 16 mods)", m.id.c_str()); continue; }
++        if (ids.size() <= size_t(n)) ids.resize(n + 1);  // mod 0 is the built-in 4-player mod
++        ids[n] = m.id;
++        const size_t sn = m.sprites_dir.empty() ? 0 : sprite_mod_.AddDir(m.sprites_dir, n);
++        const size_t tn = m.textures_dir.empty() ? 0 : texture_mod_.AddDir(m.textures_dir, n);
++        if (m.name == m.id && !m.legacy) Log("mods: warning: %s has no name in its mod.toml, the id is shown", m.id.c_str());
++        Log("mod %d: %s \"%s\" %s by %s: %s, %zu sprite(s), %zu texture(s)", n, m.id.c_str(), m.name.c_str(),
++            m.version.empty() ? "-" : m.version.c_str(), m.author.empty() ? "-" : m.author.c_str(),
++            rex_nx_mod_on(n) ? "on" : "off", sn, tn);
++      }
++      for (::gh::SpriteMod* store : {&sprite_mod_, &texture_mod_}) {
++        store->SetEnabled([](int mod) { return rex_nx_mod_on(mod) != 0; });
++        const auto& cs = store->conflicts();
++        for (size_t i = 0; i < cs.size() && i < 20; i++)
++          Log("mods: conflict: %s is in %s and in %s; %s wins", cs[i].id.c_str(), ids[cs[i].winner].c_str(),
++              ids[cs[i].loser].c_str(), ids[cs[i].winner].c_str());
++        if (cs.size() > 20) Log("mods: %zu more conflicts", cs.size() - 20);
++      }
++      sprite_mod_on_ = sprite_mod_.file_count() > 0;
++      texture_mod_on_ = texture_mod_.file_count() > 0;
++      Log("mods: %d mod(s) in the menu, %zu sprite file(s), %zu texture file(s) under %smods/", rex_nx_mod_count(), sprite_mod_.file_count(),
++          texture_mod_.file_count(), debug_dir.c_str());
 +    }
 +    rex_nx_load_settings();  // gh: rex_nx_overlay (version + fps on screen), settings.txt or the overlay_off marker
++    {
++      // gh: settings.txt "dump_tex=N" (default 0): the raw guest bytes of the first N distinct textures of 256x256 or more.
++      if (FILE* fp = std::fopen((debug_dir + "settings.txt").c_str(), "r")) {
++        char line[64];
++        int v = 0;
++        while (std::fgets(line, sizeof(line), fp)) if (std::sscanf(line, "dump_tex=%d", &v) == 1) raw_dump_left_ = v > 0 ? uint32_t(v) : 0;
++        std::fclose(fp);
++      }
++      if (raw_dump_left_) { mkdir((debug_dir + "texdump").c_str(), 0777); Log("dump_tex: the first %u large textures go to %stexdump/", raw_dump_left_, debug_dir.c_str()); }
++    }
      present_vs_ = LoadDksh(shader_dir_ + "present.vert.dksh", present_vs_shader_);
      present_fs_ = LoadDksh(shader_dir_ + "present.frag.dksh", present_fs_shader_);
      Log("deko3d backend up: shaders from %s (%s present shaders), %u MB images, %u MB data per frame",
-@@ -578,18 +890,63 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -364,7 +804,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   }
+ 
+   void ShutdownContext() override {
+-    if (queue_) dkQueueWaitIdle(queue_);
++    if (queue_ && !gpu_dead_) dkQueueWaitIdle(queue_);
+     Log("deko3d backend down: %u swaps, %u draws, %u skipped, %u without shaders, %u clears, %u resolves, %u images (%u MB), %u uploads (%u KB, %u re-uploads), %llu dirty pages",
+         swaps_, draws_, skipped_, missing_draws_, clears_, resolves_, image_count_, images_.peak >> 20, uploads_,
+         uint32_t(upload_bytes_ >> 10), reuploads_, (unsigned long long)dirty_pages_);
+@@ -403,6 +843,12 @@ class Deko3dCommandProcessor : public CommandProcessor {
+ 
+   bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count, IndexBufferInfo* index_buffer_info,
+                  bool major_mode_explicit) override {
++    if (gpu_dead_) return true;
++    if (skip_frame_) {
++      if (register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) return SkippedCopy();
++      perf_skipped_++;
++      return true;
++    }
+     SyncDirtyPages();
+     const RegisterFile& regs = *register_file_;
+     auto mode = regs.Get<reg::RB_MODECONTROL>().edram_mode;
+@@ -422,7 +868,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     if (!PrimitiveOf(prim_type, prim, rects)) { LogOnce("prim", "unsupported primitive type %u", uint32_t(prim_type)); skipped_++; return true; }
+     Frame& f = frames_[frame_];
+     DkCmdBuf cmd = f.cmdbuf;
+-    {
++    Tick perf_tick{perf_draw_};
++    if (draw_diag_) {
+       // Each shader pair's first draw, once: the state a new kind of draw comes with.
+       char key[48];
+       std::snprintf(key, sizeof(key), "pair %016llX %016llX", (unsigned long long)vs->ucode_data_hash(), (unsigned long long)ps->ucode_data_hash());
+@@ -578,23 +1025,89 @@ class Deko3dCommandProcessor : public CommandProcessor {
  
      // Textures of the pixel shader.
      std::string bound_textures;  // for the draw-type log below
 -    for (const auto& tb : ps->texture_bindings()) {
 -      auto fetch = regs.GetTextureFetch(tb.fetch_constant);
++    const uint64_t perf_tex0 = armGetSystemTick();
 +    // gh: sprite replacement. A replaced 8 bit sprite is drawn with its palette: the palette binding is the 256 wide
 +    // RGBA texture of the same draw. Both are swapped for the replacement's index image and its own palette.
 +    struct PendingTex {
@@ -399,14 +613,29 @@ index c344196..ee47555 100644
 -      if (!tex) continue;
 -      uint32_t slot = DescriptorFor(f, tex, tex->from_resolve ? 0 : fetch.swizzle);
 +      pt.tex = TextureImage(f, pt.info, pt.fetch);
-+      if (!pt.tex) continue;
++      if (!pt.tex) {
++        char key[40];
++        std::snprintf(key, sizeof(key), "notex %08X", pt.info.memory.base_address);
++        LogOnce(key, "texture at %08X (%s %ux%u) has no image: fetch %u keeps its previous binding", pt.info.memory.base_address,
++                pt.info.format_info()->name, pt.info.width + 1, pt.info.height + 1, tb.fetch_constant);
++        continue;
++      }
 +      pt.fetch_constant = tb.fetch_constant;
 +      pending_count++;
++      // gh: a mod was switched in the menu since this texture's lookup: look again (another mod may have it).
++      if (pt.tex->mod_kind && pt.tex->mod_epoch != rex_nx_mod_epoch) {
++        pt.tex->mod_epoch = rex_nx_mod_epoch;
++        pt.tex->mod = (pt.tex->mod_kind == 1 ? sprite_mod_ : texture_mod_).Find(pt.info.width + 1, pt.info.height + 1, pt.tex->mod_hash);
++      }
 +    }
-+    if (sprite_mod_on_) {
++    if (sprite_mod_on_) {  // a switched-off mod has no tex->mod: the stores' Find skips it
 +      for (size_t i = 0; i < pending_count; i++) {
 +        if (pending[i].tex->mod && !pending[i].tex->mod->true_colour && sprite_slot < 0) sprite_slot = int(i);
-+        else if (pending[i].info.width + 1 == 256 && std::strcmp(pending[i].info.format_info()->name, "k_8_8_8_8") == 0 && clut_slot < 0) clut_slot = int(i);
++        else if (pending[i].info.width + 1 == 256 && std::strcmp(pending[i].info.format_info()->name, "k_8_8_8_8") == 0 &&
++                 // gh: the hatch shader CE23671D fetches tf0, tf3 (the hatch mask, also 256x1), tf1 (the palette): the first
++                 // match was the mask, so the replacement's palette went to tf3 and its indices read the game's palette
++                 // (black above entry ~30: black Valgar with speckles). The palette is fetch 1 in both sprite shaders.
++                 (clut_slot < 0 || pending[i].fetch_constant == 1)) clut_slot = int(i);
 +      }
 +      if (sprite_slot >= 0) {
 +        if (pending[sprite_slot].tex->mod->game_palette) {
@@ -427,27 +656,189 @@ index c344196..ee47555 100644
 +      bool identity = false;  // gh: a true-colour replacement is plain RGBA: no fetch swizzle
 +      if (int(pi) == sprite_slot) tex = mod_index;
 +      else if (int(pi) == clut_slot && sprite_slot >= 0) tex = mod_clut;
++      // gh: hatching off (the menu): the hatch mask (tf3 of the sprite shader) is an all-zero image, so the shader's
++      // "mask > 0" branch never runs. No other shader hatches (it is the only one with four textures).
++      if (!rex_nx_hatching && pending[pi].fetch_constant == 3 && ps->ucode_data_hash() == 0xCE23671D5EFA0EDBull) {
++        if (HostImage* z = NoHatchImage(f)) tex = z;
++      }
 +      else if (tex->mod && tex->mod->true_colour) {
 +        if (HostImage* r = ModRgbaImage(f, tex->mod)) { tex = r; identity = true; }  // not ready: the original this time
 +      }
 +      const uint32_t fc = pending[pi].fetch_constant;
 +      uint32_t slot = DescriptorFor(f, tex, (identity || tex->from_resolve) ? 0 : fetch.swizzle);
        if (slot == UINT32_MAX) continue;
-       uint32_t sampler = (fetch.min_filter == xenos::TextureFilter::kLinear ? 8 : 0) |
-                          (fetch.mag_filter == xenos::TextureFilter::kLinear ? 4 : 0) |
-@@ -604,9 +961,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
+-      uint32_t sampler = (fetch.min_filter == xenos::TextureFilter::kLinear ? 8 : 0) |
+-                         (fetch.mag_filter == xenos::TextureFilter::kLinear ? 4 : 0) |
+-                         (fetch.clamp_x == xenos::ClampMode::kRepeat ? 2 : 0) | (fetch.clamp_y == xenos::ClampMode::kRepeat ? 1 : 0);
+-      {
++      uint32_t sampler = (fetch.min_filter == xenos::TextureFilter::kLinear ? 32 : 0) |
++                         (fetch.mag_filter == xenos::TextureFilter::kLinear ? 16 : 0) |
++                         (WrapCodeOf(fetch.clamp_x) << 2) | WrapCodeOf(fetch.clamp_y);
++      if (draw_diag_) {
+         // Each texture's first bind, once: what the game draws with (correlates with the uploads).
+         char key[32];
+         std::snprintf(key, sizeof(key), "tex %08X", info.memory.base_address);
+@@ -604,12 +1117,15 @@ class Deko3dCommandProcessor : public CommandProcessor {
                  uint32_t(fetch.clamp_y), info.memory.base_size >> 10, tex->from_resolve ? " (a resolve image)" : "");
        }
        DkResHandle handle = dkMakeTextureHandle(slot, sampler);
 -      dkCmdBufBindTextures(cmd, DkStage_Fragment, tb.fetch_constant, &handle, 1);
-+      dkCmdBufBindTextures(cmd, DkStage_Fragment, fc, &handle, 1);
-       char t[48];
+-      char t[48];
 -      std::snprintf(t, sizeof(t), " tf%u=%08X(%ux%u)", tb.fetch_constant, info.memory.base_address, tex->width, tex->height);
-+      std::snprintf(t, sizeof(t), " tf%u=%08X(%ux%u)", fc, info.memory.base_address, tex->width, tex->height);
-       bound_textures += t;
+-      bound_textures += t;
++      dkCmdBufBindTextures(cmd, DkStage_Fragment, fc, &handle, 1);
++      if (draw_diag_) {
++        char t[48];
++        std::snprintf(t, sizeof(t), " tf%u=%08X(%ux%u)", fc, info.memory.base_address, tex->width, tex->height);
++        bound_textures += t;
++      }
      }
-     {
-@@ -655,7 +1012,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+-    {
++    perf_tex_ += armGetSystemTick() - perf_tex0;
++    if (draw_diag_) {
+       // Each shader pair's first draw with each texture set, once (the texture bases name the layer).
+       char key[160];
+       std::snprintf(key, sizeof(key), "pairtex %016llX %016llX%s", (unsigned long long)vs->ucode_data_hash(),
+@@ -618,6 +1134,114 @@ class Deko3dCommandProcessor : public CommandProcessor {
+               (unsigned long long)ps->ucode_data_hash(), uint32_t(prim_type), index_count, bound_textures.empty() ? " no textures" : bound_textures.c_str());
+     }
+ 
++    // gh: diagnostics for the black enemy sprites (Valgar, the ninja, the dragon). The sprite shader: idx = tf0; colour =
++    // tf1[idx] + c3; where tf3[idx].x > 0 the colour is multiplied by c255.x - tf2(uv * c2 + c1).w (the pencil hatching);
++    // the result times c0. One line per character (the tf3 base) and again when its palettes or c0/c3/c255 change (8 per
++    // character, 160 in all). Read: c3 (negative = the game darkens), c0, c255.x (1 expected), the mask count, the hatch range.
++    if (draw_diag_ && ps->ucode_data_hash() == 0xCE23671D5EFA0EDBull && sprdiag_lines_ < 160) {
++      const PendingTex* t[4] = {};
++      for (size_t i = 0; i < pending_count; i++) if (pending[i].fetch_constant < 4) t[pending[i].fetch_constant] = &pending[i];
++      if (t[0] && t[1] && t[2] && t[3] && t[1]->info.memory.base_size >= 1024 && t[3]->info.memory.base_size >= 1024) {
++        float c[5][4];
++        const uint32_t ci[5] = {0, 1, 2, 3, 255};
++        for (int i = 0; i < 5; i++) for (int k = 0; k < 4; k++) c[i][k] = regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_256_X + ci[i] * 4 + k);
++        const uint8_t* pal = memory_->TranslatePhysical(t[1]->info.memory.base_address);
++        const uint8_t* mask = memory_->TranslatePhysical(t[3]->info.memory.base_address);
++        float keyed[12];
++        std::memcpy(keyed, c[0], 16); std::memcpy(keyed + 4, c[3], 16); std::memcpy(keyed + 8, c[4], 16);
++        const uint64_t state = ::gh::SpriteHash(pal, 1024) ^ (::gh::SpriteHash(mask, 1024) * 3) ^
++                               (::gh::SpriteHash(reinterpret_cast<const uint8_t*>(keyed), sizeof(keyed)) * 5);
++        auto& seen = sprdiag_[t[3]->info.memory.base_address];
++        if (seen.second < 8 && (!seen.second || seen.first != state)) {
++          seen.first = state;
++          const bool first = seen.second++ == 0;
++          sprdiag_lines_++;
++          uint32_t nz[4] = {}, lit = 0;
++          for (uint32_t i = 0; i < 256; i++) {
++            for (int k = 0; k < 4; k++) nz[k] += mask[i * 4 + k] != 0;
++            lit += pal[i * 4] != 0;  // guest bytes A, R, G, B
++          }
++          float q[4] = {};
++          if (!vs->vertex_bindings().empty()) {
++            const auto& vb = vs->vertex_bindings()[0];
++            auto vf = regs.GetVertexFetch(vb.fetch_constant);
++            const uint32_t* w = reinterpret_cast<const uint32_t*>(memory_->TranslatePhysical(vf.address << 2));
++            const uint32_t at[4] = {0, 1, vb.stride_words, vb.stride_words * 2 + 1};  // v0.x, v0.y, v1.x, v2.y
++            for (int i = 0; i < 4; i++) if (at[i] < vf.size) {
++              uint32_t v = vf.endian == xenos::Endian::k8in32 ? __builtin_bswap32(w[at[i]]) : w[at[i]];
++              std::memcpy(&q[i], &v, 4);
++            }
++          }
++          // The index texels that land on a black palette entry (0 = the index data fits the palette: the fault is then
++          // in the draw state, not in the textures) and the blend state of this draw.
++          uint32_t black_texels = 0, texels = 0;
++          {
++            const uint8_t* ix = memory_->TranslatePhysical(t[0]->info.memory.base_address);
++            for (uint32_t i = 0; i < t[0]->info.memory.base_size; i++) {
++              const uint8_t* e = pal + ix[i] * 4;
++              texels += ix[i] != 0;
++              black_texels += ix[i] != 0 && !(e[1] | e[2] | e[3]);
++            }
++          }
++          // A 16 colour character (the black ones: the mech, the dragon): its raw index bytes, 4 files at most, to compare
++          // with the frame in chara.mrg (the same tiled bytes).
++          // gh: the trigger was `lit <= 17`, but lit counts alpha (255 for every palette), so 0.96 wrote no file.
++          // The black sprites are the ones with a frame side above 320 (mech, dragon); the good ones stay at 320 or less.
++          if ((t[0]->info.width >= 320 || t[0]->info.height >= 320) && sprdiag_files_ < 4) {
++            sprdiag_files_++;
++            mkdir((debug_dir_ + "texdump").c_str(), 0777);
++            char path[200];
++            std::snprintf(path, sizeof(path), "%stexdump/spr_%08X_%ux%u.bin", debug_dir_.c_str(), t[0]->info.memory.base_address, t[0]->info.width + 1,
++                          t[0]->info.height + 1);
++            if (FILE* fp = std::fopen(path, "wb")) {
++              std::fwrite(memory_->TranslatePhysical(t[0]->info.memory.base_address), 1, t[0]->info.memory.base_size, fp);
++              std::fclose(fp);
++              Log("sprdiag file %s (%u bytes, the host image is %ux%u%s)", path, uint32_t(t[0]->info.memory.base_size), t[0]->tex->width, t[0]->tex->height,
++                  t[0]->tex->from_resolve ? ", a resolve image" : "");
++            } else {
++              Log("sprdiag file %s: cannot open", path);
++            }
++          }
++          auto bl = regs.Get<reg::RB_BLENDCONTROL>();
++          Log("sprdiag state mask %08X: blend colour %u/%u op %u alpha %u/%u op %u, constant %g %g %g %g, write mask %x, alpha test %u; index texels %u, on black "
++              "palette entries %u", t[3]->info.memory.base_address, uint32_t(bl.color_srcblend), uint32_t(bl.color_destblend), uint32_t(bl.color_comb_fcn),
++              uint32_t(bl.alpha_srcblend), uint32_t(bl.alpha_destblend), uint32_t(bl.alpha_comb_fcn), regs.Get<float>(XE_GPU_REG_RB_BLEND_RED),
++              regs.Get<float>(XE_GPU_REG_RB_BLEND_GREEN), regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE), regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA),
++              regs.values[XE_GPU_REG_RB_COLOR_MASK] & 0xF, uint32_t(regs.Get<reg::RB_COLORCONTROL>().alpha_test_enable), texels, black_texels);
++          Log("sprdiag #%u mask %08X pal %08X idx %08X %ux%u quad %.0f,%.0f..%.0f,%.0f | c0 %g %g %g %g | c1 %g %g | c2 %g %g | c3 %g %g %g %g | "
++              "c255 %g %g %g %g | mask nonzero per byte %u %u %u %u | pal alpha>0 %u | idx filter %u/%u mod %d/%d",
++              seen.second, t[3]->info.memory.base_address, t[1]->info.memory.base_address, t[0]->info.memory.base_address, t[0]->info.width + 1,
++              t[0]->info.height + 1, q[0], q[1], q[2], q[3], c[0][0], c[0][1], c[0][2], c[0][3], c[1][0], c[1][1], c[2][0], c[2][1], c[3][0],
++              c[3][1], c[3][2], c[3][3], c[4][0], c[4][1], c[4][2], c[4][3], nz[0], nz[1], nz[2], nz[3], lit, uint32_t(t[0]->fetch.min_filter),
++              uint32_t(t[0]->fetch.mag_filter), sprite_slot, clut_slot);
++          if (first) {
++            std::string hex[2];
++            for (int p = 0; p < 2; p++) for (uint32_t i = 0; i < 1024; i++) {
++              char h[4];
++              std::snprintf(h, sizeof(h), "%02X", (p ? mask : pal)[i]);
++              hex[p] += h;
++            }
++            Log("sprdiag pal %08X bytes ARGB: %s", t[1]->info.memory.base_address, hex[0].c_str());
++            Log("sprdiag mask %08X bytes ARGB: %s", t[3]->info.memory.base_address, hex[1].c_str());
++            char key[32];
++            std::snprintf(key, sizeof(key), "hatch %08X", t[2]->info.memory.base_address);
++            if (!logged_.count(key) && t[2]->info.memory.base_size >= 4096) {
++              const uint8_t* h = memory_->TranslatePhysical(t[2]->info.memory.base_address);
++              const uint32_t n = std::min<uint32_t>(t[2]->info.memory.base_size, 16384) / 4;
++              uint32_t lo[4] = {255, 255, 255, 255}, hi[4] = {}, sum[4] = {};
++              for (uint32_t i = 0; i < n; i++) for (int k = 0; k < 4; k++) {
++                const uint32_t v = h[i * 4 + k];
++                lo[k] = std::min(lo[k], v); hi[k] = std::max(hi[k], v); sum[k] += v;
++              }
++              LogOnce(key, "sprdiag hatch %08X %ux%u swizzle %03X clamp %u/%u: byte lanes A R G B min/max/mean %u/%u/%u %u/%u/%u %u/%u/%u %u/%u/%u",
++                      t[2]->info.memory.base_address, t[2]->info.width + 1, t[2]->info.height + 1, t[2]->fetch.swizzle, uint32_t(t[2]->fetch.clamp_x),
++                      uint32_t(t[2]->fetch.clamp_y), lo[0], hi[0], sum[0] / n, lo[1], hi[1], sum[1] / n, lo[2], hi[2], sum[2] / n, lo[3], hi[3], sum[3] / n);
++            }
++          }
++        }
++      }
++    }
++
+     // Uniforms: the ALU constants and the system constants, per stage.
+     if (!BindUniforms(f, vs, ps, vi, regs)) { skipped_++; return true; }
+ 
+@@ -634,11 +1258,23 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   }
+ 
+   bool IssueCopy() override {
++    if (gpu_dead_) return true;
++    if (skip_frame_) return SkippedCopy();
+     SyncDirtyPages();
+     return Resolve();
+   }
+ 
+   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width, uint32_t frontbuffer_height) override {
++    Tick perf_tick{perf_swap_};
++    if (gpu_dead_) {  // gh: see BeginFrame: no acquire (it aborts the process on a dead queue), no submit
++      swaps_++;
++      PerfLine();
++      return;
++    }
++    // gh: a skipped frame shows the front buffer of the last drawn frame (the game may swap between two buffers; the
++    // one of this frame was not filled).
++    if (skip_frame_ && last_front_[0]) { frontbuffer_ptr = last_front_[0]; frontbuffer_width = last_front_[1]; frontbuffer_height = last_front_[2]; }
++    else { last_front_[0] = frontbuffer_ptr; last_front_[1] = frontbuffer_width; last_front_[2] = frontbuffer_height; }
+     Frame& f = frames_[frame_];
+     DkCmdBuf cmd = f.cmdbuf;
+     HostImage* front = nullptr;
+@@ -655,7 +1291,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
      }
      // Debug readback at two swaps: what the images hold (uniform colour = a broken stage).
      std::vector<std::pair<std::string, uint32_t>> dumps;
@@ -456,13 +847,14 @@ index c344196..ee47555 100644
        auto queue_dump = [&](const char* what, HostImage* img) {
          if (!img) return;
          uint32_t bytes = img->width * img->height * 4;
-@@ -676,6 +1033,85 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -676,8 +1312,131 @@ class Deko3dCommandProcessor : public CommandProcessor {
        for (auto& it : guest_images_) if (it.second->width >= 600 && it.second != front) { char n[48]; std::snprintf(n, sizeof(n), "guest %08X%s", it.first, it.second->from_resolve ? " (resolve)" : " (upload)"); queue_dump(n, it.second); }
        dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
      }
 +    // gh overlay: the version and the fps, uploaded into this frame's image before the present pass.
 +    HostImage* overlay = nullptr;
-+    if (rex_nx_overlay) {
++    // The fps number does not depend on the overlay flag: the strip is drawn when either is on.
++    if (rex_nx_overlay || rex_nx_show_fps) {
 +      const uint64_t now = armGetSystemTick();
 +      if (!fps_tick_) fps_tick_ = now;
 +      fps_frames_++;
@@ -475,8 +867,9 @@ index c344196..ee47555 100644
 +      overlay = overlay_[frame_];
 +      if (overlay) {
 +        char text[64];
-+        if (rex_nx_show_fps) std::snprintf(text, sizeof(text), "GH %s  %u.%u fps", rex_nx_version(), fps_x10_ / 10, fps_x10_ % 10);
-+        else std::snprintf(text, sizeof(text), "GH %s", rex_nx_version());
++        if (rex_nx_overlay && rex_nx_show_fps) std::snprintf(text, sizeof(text), "GH %s  %u.%u fps", rex_nx_version(), fps_x10_ / 10, fps_x10_ % 10);
++        else if (rex_nx_overlay) std::snprintf(text, sizeof(text), "GH %s", rex_nx_version());
++        else std::snprintf(text, sizeof(text), "%u.%u fps", fps_x10_ / 10, fps_x10_ % 10);
 +        if (std::strcmp(text, overlay_text_) != 0) {
 +          RenderOverlayText(overlay_px_.data(), text);
 +          std::memcpy(overlay_text_, text, sizeof(overlay_text_));
@@ -506,24 +899,64 @@ index c344196..ee47555 100644
 +        for (uint32_t x = 0; x < kMenuW; x++) menu_px_[x] = menu_px_[(kMenuH - 1) * kMenuW + x] = 0xFFFFFFFFu;
 +        for (uint32_t y = 0; y < kMenuH; y++) menu_px_[y * kMenuW] = menu_px_[y * kMenuW + kMenuW - 1] = 0xFFFFFFFFu;
 +        const int cur = rex_nx_menu_cursor;
-+        char line[32];
-+        DrawText(menu_px_.data(), kMenuW, 12, 6, "settings");
-+        std::snprintf(line, sizeof(line), "%sresume", cur == 0 ? "> " : "  ");
-+        DrawText(menu_px_.data(), kMenuW, 12, 26, line);
-+        std::snprintf(line, sizeof(line), "%sfps counter: %s", cur == 1 ? "> " : "  ", rex_nx_show_fps ? "on" : "off");
-+        DrawText(menu_px_.data(), kMenuW, 12, 46, line);
-+        std::snprintf(line, sizeof(line), "%ssound: %s", cur == 2 ? "> " : "  ", rex_nx_sound ? "on" : "off");
-+        DrawText(menu_px_.data(), kMenuW, 12, 66, line);
-+        std::snprintf(line, sizeof(line), "%soverlay: %s", cur == 3 ? "> " : "  ", rex_nx_overlay ? "on" : "off");
-+        DrawText(menu_px_.data(), kMenuW, 12, 86, line);
-+        const struct { const char* name; int on; } cheats[4] = {
-+            {"invincible", rex_nx_cheat_invincible}, {"magic", rex_nx_cheat_mp},
-+            {"continues", rex_nx_cheat_continues}, {"attributes", rex_nx_cheat_attributes}};
-+        for (int i = 0; i < 4; i++) {
-+          std::snprintf(line, sizeof(line), "%s%s: %s", cur == 4 + i ? "> " : "  ", cheats[i].name, cheats[i].on ? "on" : "off");
-+          DrawText(menu_px_.data(), kMenuW, 12, 106 + 20 * i, line);
++        char line[80];
++        int first = 0;  // the first list line on screen (the mods page scrolls)
++        const int rows = rex_nx_menu_page == 0 ? 11 : 9;
++        auto row = [&](int i, const char* name, const char* val) {
++          if (i < first || i >= first + rows) return;
++          std::snprintf(line, sizeof(line), "%s%s%s%s", cur == i ? "> " : "  ", name, val ? ": " : "", val ? val : "");
++          DrawText(menu_px_.data(), kMenuW, 12, 26 + 20 * (i - first), line);
++        };
++        auto onoff = [](int v) { return v ? "on" : "off"; };
++        if (rex_nx_menu_page == 0) {
++          DrawText(menu_px_.data(), kMenuW, 12, 6, "settings");
++          row(0, "resume", nullptr);
++          row(1, "fps counter", onoff(rex_nx_show_fps));
++          row(2, "sound", onoff(rex_nx_sound));
++          row(3, "overlay", onoff(rex_nx_overlay));
++          row(4, "hatching", onoff(rex_nx_hatching));
++          row(5, "frame skip", rex_nx_frame_skip ? "30 fps" : "off");
++          row(6, "controls", rex_nx_controls_alt ? "alternative" : "standard");
++          row(7, "start level", rex_nx_level_name(rex_nx_start_level));
++          row(8, "go to level", nullptr);
++          row(9, "cheats", nullptr);
++          row(10, "mods", nullptr);
++        } else if (rex_nx_menu_page == 1) {
++          DrawText(menu_px_.data(), kMenuW, 12, 6, "cheats");
++          row(0, "invincible", onoff(rex_nx_cheat_invincible));
++          row(1, "magic", onoff(rex_nx_cheat_mp));
++          row(2, "continues", onoff(rex_nx_cheat_continues));
++          row(3, "attributes", onoff(rex_nx_cheat_attributes));
++          row(4, "back", nullptr);
++        } else {
++          // The mods page: one line per mod (the list scrolls), then the description of the mod under the cursor.
++          const int mods = rex_nx_mod_count(), total = mods + 1;
++          first = std::max(0, std::min(cur - 4, total - 9));
++          DrawText(menu_px_.data(), kMenuW, 12, 6, mods ? (first + 9 < total ? "mods (more below)" : "mods") : "mods: none found");
++          const size_t name_cols = kMenuCols - 2 - 5;  // "> " before, ": off" after
++          for (int i = 0; i < mods; i++) {
++            std::string name = MenuPlain(rex_nx_mod_name(i));
++            if (name.size() > name_cols) {
++              if (i == cur) {
++                // The line under the cursor scrolls: a step every 0.25 s, with a pause at both ends.
++                const size_t over = name.size() - name_cols, step = size_t(armTicksToNs(armGetSystemTick()) / 250000000ull) % (over + 8);
++                name = name.substr(step < 4 ? 0 : std::min(step - 4, over), name_cols);
++              } else {
++                name = name.substr(0, name_cols - 2) + "..";
++              }
++            }
++            row(i, name.c_str(), onoff(rex_nx_mod_on(i)));
++          }
++          row(mods, "back", nullptr);
++          for (uint32_t x = 8; x < kMenuW - 8; x++) menu_px_[210 * kMenuW + x] = 0xFFFFFFFFu;
++          if (cur < mods) {
++            const std::vector<std::string> text = MenuWrap(MenuPlain(rex_nx_mod_description(cur)), kMenuCols - 1, 2);
++            for (size_t i = 0; i < text.size(); i++) DrawText(menu_px_.data(), kMenuW, 12, 216 + 18 * uint32_t(i), text[i].c_str());
++            const std::vector<std::string> info = MenuWrap(MenuPlain(rex_nx_mod_info(cur)), kMenuCols - 1, 1);
++            if (!info.empty()) DrawText(menu_px_.data(), kMenuW, 12, 252, info[0].c_str());
++          }
 +        }
-+        DrawText(menu_px_.data(), kMenuW, 12, 194, "a ok   b back");
++        DrawText(menu_px_.data(), kMenuW, 12, 274, "a ok   b back");
 +        const uint32_t bytes = kMenuW * kMenuH * 4;
 +        const uint32_t off = f.staging.Alloc(bytes, 0x100);
 +        if (off != UINT32_MAX) {
@@ -540,9 +973,18 @@ index c344196..ee47555 100644
 +      }
 +    }
      if (swaps_ < 5) Log("swap #%u: acquiring a swapchain image", swaps_ + 1);
++    const uint64_t perf_acq0 = armGetSystemTick();
      int slot = dkQueueAcquireImage(queue_, swapchain_);
++    perf_acquire_ += armGetSystemTick() - perf_acq0;
      if (swaps_ < 5) Log("swap #%u: slot %d", swaps_ + 1, slot);
-@@ -717,6 +1153,32 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     HostImage* target = swap_images_[slot];
+     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+@@ -713,13 +1472,42 @@ class Deko3dCommandProcessor : public CommandProcessor {
+       dkCmdBufBindVtxBufferState(cmd, nullptr, 0);
+       uint32_t dslot = DescriptorFor(f, front, 0);
+       if (dslot != UINT32_MAX) {
+-        DkResHandle handle = dkMakeTextureHandle(dslot, 4);  // linear, clamp
++        DkResHandle handle = dkMakeTextureHandle(dslot, 16);  // linear, clamp
          dkCmdBufBindTextures(cmd, DkStage_Fragment, 0, &handle, 1);
          dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
        }
@@ -575,7 +1017,13 @@ index c344196..ee47555 100644
      }
      dkCmdBufBarrier(cmd, DkBarrier_Full, 0);
      DkCmdList list = dkCmdBufFinishList(cmd);
-@@ -734,6 +1196,24 @@ class Deko3dCommandProcessor : public CommandProcessor {
++    std::snprintf(frame_note_[frame_], sizeof(frame_note_[0]), "swap %u: %u draws, %u clears, %u resolves, %u re-uploads, %u resize copies, "
++                  "staging %u KB, data %u KB, menu %d, skip %d", swaps_ + 1, frame_draws_, frame_clears_, frame_resolves_, frame_reuploads_,
++                  frame_resize_copies_, f.staging.used >> 10, f.data.used >> 10, int(rex_nx_menu_open), int(skip_frame_));
+     dkQueueSubmitCommands(queue_, list);
+     dkQueueSignalFence(queue_, &f.fence, false);
+     f.fenced = true;
+@@ -734,6 +1522,24 @@ class Deko3dCommandProcessor : public CommandProcessor {
          std::unordered_set<uint32_t> distinct;
          for (uint32_t y = 0; y < 16 && h; y++)
            for (uint32_t x = 0; x < 16 && w; x++) distinct.insert(px[(y * h / 16) * w + x * w / 16]);
@@ -600,15 +1048,140 @@ index c344196..ee47555 100644
          Log("dump at swap #%u: %s: %zu distinct colours in a 16x16 grid; pixels %08X %08X %08X %08X %08X", swaps_ + 1,
              d.first.c_str(), distinct.size(), w && h ? px[0] : 0, w && h ? px[(h / 4) * w + w / 4] : 0,
              w && h ? px[(h / 2) * w + w / 2] : 0, w && h ? px[(3 * h / 4) * w + 3 * w / 4] : 0, w && h ? px[(h - 1) * w + w - 1] : 0);
-@@ -810,8 +1290,29 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -747,20 +1553,103 @@ class Deko3dCommandProcessor : public CommandProcessor {
+           frame_clears_, frame_resolves_, frame_skipped_, frame_missing_, frame_reuploads_, (unsigned long long)(dirty_pages_ - dirty_pages_at_swap_),
+           f.data.used >> 10, f.staging.used >> 10, image_count_, images_.used >> 20);
+     }
++    PerfLine();
++    // gh: frame skip (the menu, fps_cap=30). The game runs its 60 frames a second; every second one is not drawn: its
++    // draws, clears and copies are dropped whole and this swap shows the last image again, on time. The host images
++    // (render targets, resolve destinations) keep the last drawn frame, the next frame draws everything again, and a
++    // texture the game changed meanwhile is uploaded at its next bind (the dirty pages stay marked). The guest reads
++    // nothing back from the renderer, so it cannot see the difference.
++    // ponytail: parity only. A picture the game renders ONCE into a texture on a skipped frame (a pause background)
++    // is lost; SkippedCopy counts copies to a destination that has no image ("new" in the perf line). If that shows,
++    // draw such a frame late (keep its packets) or never skip the frame after a change of the copy count.
++    skip_frame_ = rex_nx_frame_skip && (swaps_ & 1);
+     dirty_pages_at_swap_ = dirty_pages_;
+-    frame_draws_ = frame_clears_ = frame_resolves_ = frame_skipped_ = frame_missing_ = frame_reuploads_ = 0;
++    frame_draws_ = frame_clears_ = frame_resolves_ = frame_skipped_ = frame_missing_ = frame_reuploads_ = frame_resize_copies_ = 0;
+     frame_ = (frame_ + 1) % kFrames;
+     BeginFrame();
+   }
+ 
+  private:
++  bool SkippedCopy() {
++    perf_skipped_++;
++    draw_util::ResolveInfo info;  // the same lookup as Resolve(): its destination is the image key
++    if (draw_util::GetResolveInfo(*register_file_, *memory_, 1, 1, false, false, info) && !info.IsCopyingDepth() &&
++        !guest_images_.count(info.copy_dest_base)) perf_skip_new_++;
++    return true;
++  }
++
++  // gh: one line a second: where the command processor's time goes, per frame. "draw" is IssueDraw without clears and
++  // copies ("tex" inside it: texture checks, hashes, uploads, binds), "copy" the resolves, "swap" the whole IssueSwap
++  // ("acquire" and "fence" inside it wait for the display and for the GPU). "gpu wait" is the time in WAIT_REG_MEM: the
++  // command processor waits for a value the guest (or its interrupt callback) writes. "guest poll" is the share of the
++  // second the game's thread spent in its own GPU poll (sub_825D6A68): it waits for the command processor there.
++  void PerfLine() {
++    const uint64_t now = armGetSystemTick();
++    perf_frames_++;
++    if (!perf_t0_) perf_t0_ = now;
++    if (now - perf_t0_ < armGetSystemTickFreq()) return;
++    const double n = perf_frames_, ms = 1e-6 / n;
++    const double sec = double(armTicksToNs(now - perf_t0_)) * 1e-9;
++    uint64_t kind[4];
++    double wait = 0;
++    for (int i = 0; i < 4; i++) {
++      const uint64_t v = rex_nx_wait_kind_ns[i];
++      kind[i] = v - perf_kind_[i];
++      perf_kind_[i] = v;
++      wait += double(kind[i]);
++    }
++    const uint64_t poll = rex_nx_guest_poll_ticks, hooks = rex_nx_hook_calls;
++    std::printf("[dk] perf: %.1f fps | frame ms: draw %.2f (tex %.2f, %u draws), clear %.2f (%u), copy %.2f (%u), swap %.2f "
++                "(acquire %.2f, fence %.2f) | uploads %u, %u KB | gpu wait %.2f ms: reg %.2f, 1002 %.2f, 1006 %.2f, other %.2f"
++                " | guest poll %.0f%% | hooks %llu/s | skip %s: %u packets/s, %u new, upload %.2f (detile %.2f) ms\n",
++                n / sec, double(armTicksToNs(perf_draw_)) * ms, double(armTicksToNs(perf_tex_)) * ms, uint32_t((draws_ - perf_draws_) / n),
++                double(armTicksToNs(perf_clear_)) * ms, uint32_t((clears_ - perf_clears_) / n), double(armTicksToNs(perf_copy_)) * ms,
++                uint32_t((resolves_ - perf_resolves_) / n), double(armTicksToNs(perf_swap_)) * ms, double(armTicksToNs(perf_acquire_)) * ms,
++                double(armTicksToNs(perf_fence_)) * ms, uploads_ - perf_uploads_, uint32_t((upload_bytes_ - perf_upload_bytes_) >> 10),
++                wait * ms, double(kind[0]) * ms, double(kind[1]) * ms, double(kind[2]) * ms, double(kind[3]) * ms,
++                double(armTicksToNs(poll - perf_poll_)) * 1e-7 / sec, (unsigned long long)(double(hooks - perf_hooks_) / sec),
++                rex_nx_frame_skip ? "on" : "off", uint32_t(perf_skipped_ / sec), perf_skip_new_, double(armTicksToNs(perf_upload_)) * ms,
++                double(armTicksToNs(perf_detile_)) * ms);
++    perf_skipped_ = perf_skip_new_ = 0;
++    perf_upload_ = perf_detile_ = 0;
++    perf_draw_ = perf_tex_ = perf_clear_ = perf_copy_ = perf_swap_ = perf_acquire_ = perf_fence_ = 0;
++    perf_draws_ = draws_; perf_clears_ = clears_; perf_resolves_ = resolves_; perf_uploads_ = uploads_;
++    perf_upload_bytes_ = upload_bytes_; perf_poll_ = poll; perf_hooks_ = hooks;
++    perf_frames_ = 0;
++    perf_t0_ = now;
++  }
++
+   // ----- frames ---------------------------------------------------------------------------------
+   void BeginFrame() {
++    if (gpu_dead_) return;
+     Frame& f = frames_[frame_];
+     if (f.fenced) {
+       if (swaps_ < 6) Log("frame %u: waiting for its fence", frame_);
++      const uint64_t perf_f0 = armGetSystemTick();
+       DkResult r = dkFenceWait(&f.fence, 2000000000ll);  // 2 s: a hang is logged, not silent
+-      if (r != DkResult_Success) Log("frame %u: fence wait result %d (GPU hang?)", frame_, int(r));
++      perf_fence_ += armGetSystemTick() - perf_f0;
++      if (r != DkResult_Success) {
++        Log("frame %u: fence wait result %d (GPU hang?), swap %u, %u images, %zu free, %zu pending", frame_, int(r), swaps_, image_count_,
++            free_images_.size(), pending_free_[0].size() + pending_free_[1].size());
++        DumpImageEvents();
++        // gh: the frame that waits is this slot's last one; the other slot's ran before or after it.
++        for (uint32_t i = 0; i < kFrames; i++) Log("frame %u was %s", i, frame_note_[i]);
++        // A hung channel never comes back, and the next dkQueueAcquireImage aborts the process (0.115: crash report
++        // 2359-0001 from dk::detail::RaiseError). Stop all GPU work: the game and the sound run on, the picture stays.
++        // The second timeout in a row decides too, so one slow frame (sleep, HOME) does not end the picture.
++        const bool queue_error = dkQueueIsInErrorState(queue_);
++        if (queue_error || ++fence_timeouts_ >= 2) {
++          gpu_dead_ = true;
++          Log("GPU is hung (queue error state %d): drawing stopped, the picture stays frozen. Close the game from HOME.", int(queue_error));
++          std::fflush(stdout);
++          return;
++        }
++        std::fflush(stdout);
++      } else {
++        fence_timeouts_ = 0;
++      }
++      free_images_.insert(free_images_.end(), pending_free_[frame_].begin(), pending_free_[frame_].end());
++      pending_free_[frame_].clear();
+       if (swaps_ < 6) Log("frame %u: fence done", frame_);
+       f.fenced = false;
+     }
+@@ -810,8 +1699,48 @@ class Deko3dCommandProcessor : public CommandProcessor {
    }
  
    // ----- images ---------------------------------------------------------------------------------
 +  // gh: images replaced by a resize (or a format change) wait here for a request of the same shape: the
 +  // pool is a bump allocator and a per-frame resize ping-pong filled 448 MB in minutes (finding 0.22).
++  // The old image may still be sampled or copied by a command buffer that has not run yet (this frame or the
++  // other one in flight): it is reusable only after this frame slot's fence (BeginFrame). 0.85 froze in level 3
++  // right after a resize 576x192 -> 64x160 (gh_log line 15817); reusing at once was the one unfenced hazard.
 +  std::vector<HostImage*> free_images_;
++  std::vector<HostImage*> pending_free_[kFrames];
 +  void RecycleImage(HostImage* img) {
-+    if (img && !img->is_depth) free_images_.push_back(img);
++    if (img && !img->is_depth) pending_free_[frame_].push_back(img);
++  }
++
++  // The last image events, written to the log when a fence wait times out.
++  struct ImageEvent { char text[96]; };
++  ImageEvent events_[32];
++  uint32_t event_count_ = 0;
++  void NoteImage(const char* fmt, ...) __attribute__((format(printf, 2, 3))) {
++    va_list ap;
++    va_start(ap, fmt);
++    std::vsnprintf(events_[event_count_++ % 32].text, sizeof(ImageEvent::text), fmt, ap);
++    va_end(ap);
++  }
++  void DumpImageEvents() {
++    const uint32_t n = event_count_ < 32 ? event_count_ : 32;
++    for (uint32_t i = 0; i < n; i++) Log("last image event -%u: %s", n - i, events_[(event_count_ - n + i) % 32].text);
 +  }
 +
    HostImage* CreateImage(uint32_t width, uint32_t height, DkImageFormat format, uint32_t flags, bool is_depth) {
@@ -630,7 +1203,7 @@ index c344196..ee47555 100644
      DkImageLayoutMaker lm;
      dkImageLayoutMakerDefaults(&lm, device_);
      lm.flags = flags;
-@@ -824,11 +1325,36 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -824,11 +1753,36 @@ class Deko3dCommandProcessor : public CommandProcessor {
      uint32_t align = dkImageLayoutGetAlignment(&img->layout);
      uint32_t off = images_.Alloc(uint32_t(size), align);
      if (off == UINT32_MAX) {
@@ -667,49 +1240,111 @@ index c344196..ee47555 100644
      img->format = format;
      img->width = width;
      img->height = height;
-@@ -892,6 +1418,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -891,11 +1845,17 @@ class Deko3dCommandProcessor : public CommandProcessor {
+         fresh->guest_base = base;
          Log("image at %08X recreated: format %u -> %u, %ux%u -> %ux%u", base, uint32_t(img->format), uint32_t(format), img->width,
              img->height, fresh->width, fresh->height);
++        NoteImage("swap %u frame %u recreated %08X fmt %u->%u %ux%u->%ux%u", swaps_ + 1, frame_, base, uint32_t(img->format), uint32_t(format), img->width,
++                  img->height, fresh->width, fresh->height);
          it->second = fresh;
 +        RecycleImage(img);
          return fresh;
        }
        if (img->width == width && img->height == height) return img;
-@@ -915,7 +1442,8 @@ class Deko3dCommandProcessor : public CommandProcessor {
-       resized->checked_serial = img->checked_serial;
+       if (at_least && width <= img->width && height <= img->height) return img;
++      // gh: a resolve rect is a multiple of 8 (320x184) but the texture fetch is exact (320x180): growing here made the
++      // image ping-pong between the two sizes (a new image and a copy, several times per frame). The resolve clips instead.
++      if (at_least && width <= img->width + 7 && height <= img->height + 7) return img;
+       if (at_least) {
+         width = std::max(width, img->width);
+         height = std::max(height, img->height);
+@@ -907,15 +1867,25 @@ class Deko3dCommandProcessor : public CommandProcessor {
+       dkImageViewDefaults(&sv, &img->image);
+       dkImageViewDefaults(&dv, &resized->image);
+       DkImageRect sr{0, 0, 0, cw, ch, 1}, dr{0, 0, 0, cw, ch, 1};
+-      dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+-      dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
+-      dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+-      resized->from_resolve = img->from_resolve;
+-      resized->content_serial = img->content_serial;
+-      resized->checked_serial = img->checked_serial;
++      // gh: only a resolve destination keeps its picture. A texture of another size at the same address is another
++      // texture: the old bytes are wrong for it, the upload fills it (content_serial 0). Both GPU hangs (0.85 level 3,
++      // 0.115 title) were in the frame of such a texture resize copy (576x192 -> 64x160 k_8, 1280x720 -> 672x720 DXT1);
++      // 0.95 did one (96x64 -> 64x64) without a hang, so the copy is a suspect, not a proven cause.
++      if (img->from_resolve) {
++        dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
++        dkCmdBufCopyImage(f.cmdbuf, &sv, &sr, &dv, &dr, 0);
++        dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
++        frame_resize_copies_++;
++        resized->from_resolve = true;
++        resized->content_serial = img->content_serial;
++        resized->checked_serial = img->checked_serial;
++      }
        resized->guest_base = base;
        Log("image at %08X resized %ux%u -> %ux%u", base, img->width, img->height, width, height);
 -      it->second = resized;  // the old image's memory stays allocated (bump pool)
++      NoteImage("swap %u frame %u resized %08X %ux%u->%ux%u (%s)", swaps_ + 1, frame_, base, img->width, img->height, width, height,
++                img->from_resolve ? "copied" : "texture, no copy");
 +      it->second = resized;
 +      RecycleImage(img);  // gh: its pool memory is reused by the next request of its size
        return resized;
      }
      HostImage* img = CreateImage(std::max(width, create_w), std::max(height, create_h), format,
-@@ -953,6 +1481,109 @@ class Deko3dCommandProcessor : public CommandProcessor {
-     return img;
-   }
- 
+@@ -929,17 +1899,34 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   HostImage* TextureImage(Frame& f, const TextureInfo& info, const xenos::xe_gpu_texture_fetch_t& fetch) {
+     DkImageFormat format;
+     if (!TextureFormatOf(info.format, format)) {
+-      LogOnce("tfmt", "unsupported texture format %s", info.format_info()->name);
++      LogOnce((std::string("tfmt ") + info.format_info()->name).c_str(), "unsupported texture format %s %ux%u at %08X: the draw keeps whatever was bound (stale)",
++              info.format_info()->name, info.width + 1, info.height + 1, info.memory.base_address);
+       return nullptr;
+     }
+     uint32_t base = info.memory.base_address;
+     // TextureInfo keeps the fetch constant's fields: the size minus one.
+     HostImage* img = GuestImage(f, base, info.width + 1, info.height + 1, format, false);
+-    if (!img) return nullptr;
++    // gh: with the pool full GuestImage returns the old image of another size: an upload into a smaller one would write
++    // outside it.
++    if (!img || img->width < info.width + 1 || img->height < info.height + 1) return nullptr;
+     if (img->checked_serial == serial_) return img;  // already checked for this draw
+     img->checked_serial = serial_;
+     // Never filled, or written by the guest (or a file read) after the upload / resolve that filled it.
+-    if (img->content_serial && !WrittenSince(base, info.memory.base_size, img->content_serial)) return img;
++    uint32_t extent = info.memory.base_size;
++    if (info.is_tiled) {
++      const FormatInfo* fi = info.format_info();
++      const uint32_t bw = (info.width + fi->block_width) / fi->block_width, bh = (info.height + fi->block_height) / fi->block_height;  // size minus one in the fetch
++      extent = std::max(extent, gh_tex::TiledExtentBytes(bw, bh, GuestPitchBlocks(info.pitch, fi->block_width), fi->bytes_per_block()));
++    }
++    // gh: a palette is 1 KB: its guest bytes are compared at every bind, so a write the dirty bytes missed (a host write,
++    // a store form without a mark) cannot leave a stale palette. Larger textures trust the dirty bytes.
++    const bool small = extent <= 4096 && !img->from_resolve;
++    const uint64_t hash = small ? ::gh::SpriteHash(memory_->TranslatePhysical(base), extent) : 0;
++    if (img->content_serial && !WrittenSince(base, extent, img->content_serial)) {
++      if (!small || hash == img->content_hash) return img;
++      if (unmarked_changes_++ < 20) Log("texture at %08X (%ux%u) changed WITHOUT a dirty mark: uploaded again (a store path does not mark its page)",
++                                        base, info.width + 1, info.height + 1);
++    }
+     // A failed re-upload (staging ring full) keeps the previous contents rather than unbinding the slot.
+     if (!UploadTexture(f, *img, info, fetch.endianness)) return img->content_serial ? img : nullptr;
+     if (img->content_serial) {
+@@ -950,10 +1937,155 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     }
+     img->from_resolve = false;
+     img->content_serial = serial_;
++    img->content_hash = hash;
++    return img;
++  }
++
 +  // gh: button glyphs, see the block above kGlyphW.
 +  void PatchGlyphs(const FormatInfo* fi, uint8_t* staged, uint32_t w, uint32_t h) {
 +    const std::string name(fi->name);
 +    constexpr size_t kTopBytes = size_t(75) * kAtlasW * 2;
 +    if (name == "k_4_4_4_4" && w == kAtlasW && h == kAtlasH) {
 +      atlas_top_.assign(staged, staged + kTopBytes);
-+      if (SwapAtlasGlyphs(staged)) Log("button glyphs: A<->B and X<->Y swapped in the UI font atlas");
++      if (SwapAtlasGlyphs(staged)) Log("button glyphs: X<->Y swapped in the UI font atlas (A and B follow the name mapping)");
 +      else LogOnce("glyphs-atlas", "button glyphs: the UI font atlas does not look as expected, left alone");
-+    } else if (name == "k_8_8_8_8" && w == 288 && h == 96) {
-+      if (atlas_top_.empty()) {
-+        // The atlas is not uploaded yet (the title comes first): read its top rows from guest memory, where
-+        // every run so far has it (validated by the colours below).
-+        const uint8_t* g = memory_->TranslatePhysical(kAtlasPhysical);
-+        if (g) {
-+          atlas_top_.resize(kTopBytes);
-+          for (size_t i = 0; i < kTopBytes; i += 2) { atlas_top_[i] = g[i + 1]; atlas_top_[i + 1] = g[i]; }
-+        }
-+      }
-+      if (!atlas_top_.empty() && AtlasCellIs(atlas_top_.data(), 1) && ReplaceTitleGlyph(staged, atlas_top_.data()))
-+        Log("button glyphs: the A disc of PRESS A BUTTON replaced by B");
-+      else LogOnce("glyphs-title", "button glyphs: no B icon available for the title, left alone");
 +    }
 +  }
 +
@@ -731,6 +1366,14 @@ index c344196..ee47555 100644
 +  }
 +
 +  // gh: copies tightly packed texels into an image (the replacement sprites).
++  // gh: a 256x1 image of zeros, made once: the hatch mask while hatching is off. nullptr when it did not fit this time.
++  HostImage* NoHatchImage(Frame& f) {
++    if (!no_hatch_) no_hatch_ = CreateImage(256, 1, DkImageFormat_RGBA8_Unorm, DkImageFlags_UsageRender, false);
++    static const uint8_t zero[1024] = {};
++    if (no_hatch_ && !no_hatch_ready_) no_hatch_ready_ = UploadRaw(f, *no_hatch_, zero, sizeof(zero), 256, 1);
++    return no_hatch_ready_ ? no_hatch_ : nullptr;
++  }
++
 +  bool UploadRaw(Frame& f, HostImage& img, const uint8_t* data, uint32_t bytes, uint32_t w, uint32_t h) {
 +    uint32_t off = f.staging.Alloc(bytes, 0x100);
 +    if (off == UINT32_MAX) { LogOnce("staging", "staging ring full: %u KB texture not uploaded", bytes >> 10); return false; }
@@ -789,33 +1432,94 @@ index c344196..ee47555 100644
 +      m->gpu_state |= 1;
 +      std::vector<uint8_t>().swap(m->rgba);  // on the GPU now
 +    }
-+    return img;
+     return img;
+   }
+ 
++  // gh: diagnostics, the first 40 uploads of an unusual shape: what the staging decode assumes versus the fetch constant.
++  // Look for: "packed 1" (mip tail textures: the base is at an offset the decode ignores), mips, a stride that differs
++  // from the pitch, a texture that is not 2D.
++  void UploadDiag(const FormatInfo* fi, const TextureInfo& info, uint32_t width, uint32_t height) {
++    const uint32_t stride = GuestPitchBlocks(info.pitch, fi->block_width);
++    const bool odd = info.has_packed_mips || info.mip_max_level > 0 || std::min(width, height) <= 16 ||
++                     stride != info.pitch / fi->block_width || info.pitch != ((width + 31) & ~31u) ||
++                     info.dimension != xenos::DataDimension::k2DOrStacked || info.is_stacked;
++    if (!odd || diag_count_ >= 40) return;
++    diag_count_++;
++    Log("texdiag %s %ux%u %s pitch %u (stride %u blocks) packed %u mips %u..%u dim %u stacked %u base %08X mip %08X endian %u", fi->name, width, height,
++        info.is_tiled ? "tiled" : "linear", info.pitch, stride, info.has_packed_mips, info.mip_min_level, info.mip_max_level, uint32_t(info.dimension),
++        info.is_stacked, info.memory.base_address, info.memory.mip_address, uint32_t(info.endianness));
++  }
++  uint32_t diag_count_ = 0;
++
++  // gh: dump_tex=N: raw guest bytes (the memory behind the fetch constant, before detile and endian swap) and a .txt with the
++  // layout, for tools/decode_texdump.py.
++  uint32_t raw_dump_left_ = 0;
++  std::unordered_set<uint64_t> raw_dumped_;
++  void DumpRaw(const FormatInfo* fi, const TextureInfo& info, uint32_t width, uint32_t height, uint32_t stride, const uint8_t* src,
++               xenos::Endian endian) {
++    if (!raw_dump_left_ || width < 256 || height < 256) return;
++    if (!raw_dumped_.insert((uint64_t(info.memory.base_address) << 24) ^ (uint64_t(width) << 12) ^ height).second) return;
++    raw_dump_left_--;
++    // The tiled extent: rows rounded up to whole 32 block tiles, stride blocks wide.
++    const uint32_t bpb = fi->bytes_per_block();
++    const uint32_t brows = (height + fi->block_height - 1) / fi->block_height;
++    size_t bytes = size_t(stride) * ((brows + 31) & ~31u) * bpb;
++    if (bytes < info.memory.base_size) bytes = info.memory.base_size;
++    if (bytes > (32u << 20)) bytes = 32u << 20;
++    char path[200];
++    std::snprintf(path, sizeof(path), "%stexdump/t%08X_%ux%u_%s", debug_dir_.c_str(), info.memory.base_address, width, height, fi->name);
++    std::string bin = std::string(path) + ".bin", txt = std::string(path) + ".txt";
++    if (FILE* fp = std::fopen(bin.c_str(), "wb")) { std::fwrite(src, 1, bytes, fp); std::fclose(fp); }
++    if (FILE* fp = std::fopen(txt.c_str(), "w")) {
++      std::fprintf(fp, "format %s\nwidth %u\nheight %u\npitch %u\nstride_blocks %u\nblock_width %u\nblock_height %u\nbytes_per_block %u\nendian %u\ntiled %u\n"
++                       "base %08X\nbase_size %u\npacked_mips %u\nmip_max %u\nbin_bytes %zu\n",
++                   fi->name, width, height, info.pitch, stride, fi->block_width, fi->block_height, bpb, uint32_t(endian), info.is_tiled ? 1 : 0,
++                   info.memory.base_address, uint32_t(info.memory.base_size), info.has_packed_mips ? 1 : 0, uint32_t(info.mip_max_level), bytes);
++      std::fclose(fp);
++    }
++    Log("dump_tex: %s %ux%u pitch %u endian %u -> %s (%zu KB)", fi->name, width, height, info.pitch, uint32_t(endian), bin.c_str(), bytes >> 10);
 +  }
 +
    bool UploadTexture(Frame& f, HostImage& img, const TextureInfo& info, xenos::Endian endian) {
++    Tick perf_tick{perf_upload_};
      const FormatInfo* fi = info.format_info();
      const uint32_t width = info.width + 1, height = info.height + 1;  // TextureInfo keeps size minus one
-@@ -970,7 +1601,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
-       u.offset_y = 0;
-       u.width = bw;
-       u.height = bh;
+     uint32_t bw = (width + fi->block_width - 1) / fi->block_width;
+@@ -964,27 +2096,61 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     if (off == UINT32_MAX) { LogOnce("staging", "staging ring full: %u KB texture not uploaded", bytes >> 10); return false; }
+     uint8_t* dst = f.staging.cpu + off;
+     const uint8_t* src = memory_->TranslatePhysical(info.memory.base_address);
+-    if (info.is_tiled) {
+-      texture_conversion::UntileInfo u{};
+-      u.offset_x = 0;
+-      u.offset_y = 0;
+-      u.width = bw;
+-      u.height = bh;
 -      u.input_pitch = info.pitch;
-+      u.input_pitch = info.pitch / fi->block_width;  // gh: TextureInfo::pitch is in texels; Untile wants blocks (DXT: a quarter)
-       u.output_pitch = bw;
-       u.input_format_info = fi;
-       u.output_format_info = fi;
-@@ -978,9 +1609,43 @@ class Deko3dCommandProcessor : public CommandProcessor {
-       texture_conversion::Untile(dst, src, &u);
-     } else {
-       uint32_t row = bw * bpb;
+-      u.output_pitch = bw;
+-      u.input_format_info = fi;
+-      u.output_format_info = fi;
+-      u.copy_callback = [endian](void* o, const void* i, size_t n) { texture_conversion::CopySwapBlock(endian, o, i, n); };
+-      texture_conversion::Untile(dst, src, &u);
+-    } else {
+-      uint32_t row = bw * bpb;
 -      uint32_t src_row = info.pitch * bpb;
-+      uint32_t src_row = (info.pitch / fi->block_width) * bpb;  // gh: pitch in texels -> blocks
-       for (uint32_t y = 0; y < bh; y++) texture_conversion::CopySwapBlock(endian, dst + y * row, src + y * src_row, row);
-     }
+-      for (uint32_t y = 0; y < bh; y++) texture_conversion::CopySwapBlock(endian, dst + y * row, src + y * src_row, row);
++    const uint32_t stride = GuestPitchBlocks(info.pitch, fi->block_width);  // gh: pitch is in texels, the tiles are 32 BLOCKS wide: round up (DXT 608 -> 160, not 152)
++    DumpRaw(fi, info, width, height, stride, src, endian);
++    {
++      Tick detile_tick{perf_detile_};
++      if (info.is_tiled) gh_tex::DetileBlocks(dst, src, bw, bh, stride, bpb, uint32_t(endian));
++      else gh_tex::CopyLinearBlocks(dst, src, bw, bh, stride, bpb, uint32_t(endian));
++    }
 +    img.mod = nullptr;
++    img.mod_kind = 0;
++    img.mod_epoch = rex_nx_mod_epoch;
 +    if (sprite_mod_on_ && std::strcmp(fi->name, "k_8") == 0) {
 +      // gh: 8 bit textures are the sprite frames (indices; the palette is a second texture). Identify by content.
 +      const uint64_t hash = ::gh::SpriteHash(dst, size_t(width) * height);
++      img.mod_kind = 1;
++      img.mod_hash = hash;
 +      img.mod = sprite_mod_.Find(width, height, hash);
 +      if (img.mod) {
 +        const std::string id = ::gh::SpriteId(width, height, hash);
@@ -837,19 +1541,29 @@ index c344196..ee47555 100644
 +      const std::string id = ::gh::SpriteId(width, height, hash);
 +      if (dump_tex_) LogOnce(("textureid " + id).c_str(), "texture id %s (%s)", id.c_str(), fi->name);
 +      if (texture_lookup) {
++        img.mod_kind = 2;
++        img.mod_hash = hash;
 +        img.mod = texture_mod_.Find(width, height, hash);
 +        const std::string key = "texmod " + id;  // one line per id: replaced, load error or no file
 +        if (img.mod) LogOnce(key.c_str(), "texture mod: %s replaced (%ux%u -> %ux%u)", id.c_str(), width, height, img.mod->w, img.mod->h);
 +        else if (!texture_mod_.last_error().empty()) LogOnce(key.c_str(), "texture mod: %s", texture_mod_.last_error().c_str());
 +        else LogOnce(key.c_str(), "texture mod: no file for %s (%s at %08X)", id.c_str(), fi->name, info.memory.base_address);
 +      }
-+    }
+     }
 +    if (REXCVAR_GET(button_glyphs) == "switch") PatchGlyphs(fi, dst, width, height);
 +    if (dump_tex_) DumpTexture(fi, info, dst, width, height);
++    UploadDiag(fi, info, width, height);
      DkCopyBuf cb{f.staging.gpu + off, 0, 0};
      DkImageView view;
      dkImageViewDefaults(&view, &img.image);
-@@ -1064,6 +1729,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     DkImageRect rect{0, 0, 0, width, height, 1};
++    // gh: the copy engine must not overwrite an image that earlier draws (this frame or the one in flight) still sample:
++    // a re-upload in place, a recycled pool slot. One wait per draw is enough (the barrier after each copy covers later copies).
++    if (serial_ != upload_barrier_serial_) { dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, 0); upload_barrier_serial_ = serial_; }
+     dkCmdBufCopyBufferToImage(f.cmdbuf, &cb, &view, &rect, 0);
+     dkCmdBufBarrier(f.cmdbuf, DkBarrier_Full, DkInvalidateFlags_Image);
+     uploads_++;
+@@ -1064,6 +2230,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
      sys.alpha[1] = float(uint32_t(cc.alpha_func));
      sys.alpha[2] = regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF);
      std::memcpy(sys.bools, &regs.values[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], sizeof(sys.bools));
@@ -857,7 +1571,23 @@ index c344196..ee47555 100644
      std::memcpy(f.data.cpu + sys_off, &sys, sizeof(sys));
      DkBufExtents vs_bufs[2] = {{f.data.gpu + vs_off, 4096}, {f.data.gpu + sys_off, sizeof(SysConstants)}};
      DkBufExtents ps_bufs[2] = {{f.data.gpu + ps_off, 4096}, {f.data.gpu + sys_off, sizeof(SysConstants)}};
-@@ -1168,11 +1834,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -1087,6 +2254,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   }
+ 
+   bool ClearDraw(uint32_t vertex_count, xenos::EdramMode mode) {
++    Tick perf_tick{perf_clear_};
+     const RegisterFile& regs = *register_file_;
+     Frame& f = frames_[frame_];
+     DkCmdBuf cmd = f.cmdbuf;
+@@ -1152,6 +2320,7 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   }
+ 
+   bool Resolve() {
++    Tick perf_tick{perf_copy_};
+     const RegisterFile& regs = *register_file_;
+     Frame& f = frames_[frame_];
+     DkCmdBuf cmd = f.cmdbuf;
+@@ -1168,11 +2337,13 @@ class Deko3dCommandProcessor : public CommandProcessor {
      uint32_t w = info.coordinate_info.width_div_8 * 8, h = info.height_div_8 * 8;
      uint32_t dest_pitch = info.copy_dest_coordinate_info.pitch_aligned_div_32 * 32;
      uint32_t dest_height = info.copy_dest_coordinate_info.height_aligned_div_32 * 32;
@@ -872,13 +1602,33 @@ index c344196..ee47555 100644
      if (x + w > src->width) w = x < src->width ? src->width - x : 0;
      if (y + h > src->height) h = y < src->height ? src->height - y : 0;
      if (dx + w > dst->width) w = dx < dst->width ? dst->width - dx : 0;
-@@ -1277,6 +1945,21 @@ class Deko3dCommandProcessor : public CommandProcessor {
+@@ -1261,7 +2432,6 @@ class Deko3dCommandProcessor : public CommandProcessor {
+     std::vprintf(fmt, ap);
+     std::printf("\n");
+     va_end(ap);
+-    std::fflush(stdout);
+   }
+ 
+   DkDevice device_ = nullptr;
+@@ -1277,9 +2447,37 @@ class Deko3dCommandProcessor : public CommandProcessor {
    bool present_vs_ = false, present_fs_ = false;
    bool present_target_ = false;
    bool dump_images_ = false;
 +  bool dump_tex_ = false;  // gh: marker dk_dump_tex
++  bool draw_diag_ = false;  // gh: marker dk_diag
++  bool skip_frame_ = false;  // gh: frame skip: this guest frame is not drawn
++  bool gpu_dead_ = false;    // gh: a fence never signalled (BeginFrame): no GPU work any more
++  uint32_t fence_timeouts_ = 0, frame_resize_copies_ = 0;
++  char frame_note_[kFrames][192] = {};  // gh: what each frame slot last submitted, for the log of a hang
++  uint32_t perf_skipped_ = 0, perf_skip_new_ = 0, last_front_[3] = {};
++  uint64_t perf_upload_ = 0, perf_detile_ = 0;
++  uint64_t perf_draw_ = 0, perf_tex_ = 0, perf_clear_ = 0, perf_copy_ = 0, perf_swap_ = 0, perf_acquire_ = 0, perf_fence_ = 0;
++  uint64_t perf_t0_ = 0, perf_kind_[4] = {}, perf_poll_ = 0, perf_hooks_ = 0, perf_upload_bytes_ = 0;
++  uint32_t perf_frames_ = 0, perf_draws_ = 0, perf_clears_ = 0, perf_resolves_ = 0, perf_uploads_ = 0;
 +  ::gh::SpriteMod sprite_mod_;  // gh: replacement sprites from the mod folder
 +  bool sprite_mod_on_ = false;
++  HostImage* no_hatch_ = nullptr;
++  bool no_hatch_ready_ = false;
 +  ::gh::SpriteMod texture_mod_;  // gh: replacement true-colour textures (RGBA, mods/textures/)
 +  bool texture_mod_on_ = false;
 +  std::unordered_set<uint64_t> dumped_tex_;
@@ -894,6 +1644,89 @@ index c344196..ee47555 100644
    std::string shader_dir_;
    std::vector<uint32_t> page_serial_ = std::vector<uint32_t>(0x20000);  // per 4 KB physical page: the draw serial of its last write
    uint32_t serial_ = 1;  // the draw serial (SyncDirtyPages)
++  uint32_t upload_barrier_serial_ = 0;  // gh: the draw serial of the last wait before a texture copy
+   uint64_t dirty_pages_ = 0, dirty_pages_at_swap_ = 0;
+   std::unordered_map<uint64_t, DkShaderObj*> shaders_;
+   std::unordered_map<uint64_t, HostImage*> targets_;       // EDRAM base/pitch -> render target
+@@ -1289,6 +2487,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
+   std::unordered_set<std::string> logged_;
+   uint32_t swaps_ = 0, draws_ = 0, skipped_ = 0, missing_draws_ = 0, missing_shaders_ = 0, clears_ = 0, resolves_ = 0;
+   uint32_t image_count_ = 0, uploads_ = 0, reuploads_ = 0;
++  uint32_t sprdiag_files_ = 0;
++  uint32_t unmarked_changes_ = 0, sprdiag_lines_ = 0;  // gh: the small-texture hash check and the sprite diagnostics
++  std::unordered_map<uint32_t, std::pair<uint64_t, uint32_t>> sprdiag_;  // per mask texture: the last state hash, lines written
+   uint64_t upload_bytes_ = 0;
+   uint32_t frame_draws_ = 0, frame_clears_ = 0, frame_resolves_ = 0, frame_skipped_ = 0, frame_missing_ = 0, frame_reuploads_ = 0;
+ };
+diff --git b/src/gpu/tile_pitch.h a/src/gpu/tile_pitch.h
+new file mode 100644
+index 0000000..5fec533
+--- /dev/null
++++ a/src/gpu/tile_pitch.h
+@@ -0,0 +1,63 @@
++// gh: the guest row stride of a texture, in blocks. The Xenos tiles are 32x32 BLOCKS, so the stride is the fetch pitch
++// (texels, a multiple of 32) in blocks, rounded up to 32 blocks. For 4x4 DXT blocks a pitch of 608 texels is 152 blocks
++// but the data is laid out with 160 (reference: rexglue-sdk GetGuestTextureLayout, row_pitch_blocks_tile_aligned).
++#pragma once
++#include <cstdint>
++
++inline uint32_t GuestPitchBlocks(uint32_t pitch_texels, uint32_t block_width) {
++  uint32_t blocks = (pitch_texels + block_width - 1) / block_width;
++  return (blocks + 31u) & ~31u;
++}
++
++// gh: the guest texture layout in one place, so a host test (tools/guest_texture_test.cpp) can check it. Offsets are the
++// ReXGlue SDK's (texture/conversion.cpp Untile); the endian modes are Xenos Endian 1 = 8in16, 2 = 8in32, 3 = 16in32.
++#include <cstddef>
++#include <cstring>
++
++namespace gh_tex {
++
++inline uint32_t TiledRow(uint32_t y, uint32_t width_blocks, uint32_t l) {
++  uint32_t macro = ((y / 32) * (width_blocks / 32)) << (l + 7), micro = ((y & 6) << 2) << l;
++  return macro + ((micro & ~0xFu) << 1) + (micro & 0xF) + ((y & 8) << (3 + l)) + ((y & 1) << 4);
++}
++inline uint32_t TiledCol(uint32_t x, uint32_t y, uint32_t l, uint32_t base) {
++  uint32_t macro = (x / 32) << (l + 7), micro = (x & 7) << l;
++  uint32_t o = base + (macro + ((micro & ~0xFu) << 1) + (micro & 0xF));
++  return ((o & ~0x1FFu) << 3) + ((o & 0x1C0) << 2) + (o & 0x3F) + ((y & 16) << 7) + (((((y & 8) >> 2) + (x >> 3)) & 3) << 6);
++}
++
++// Copies n bytes (one block or one row) from guest to host order; a tail that is not a whole 2 or 4 byte unit is copied as is.
++inline void SwapCopy(uint32_t endian, uint8_t* o, const uint8_t* i, size_t n) {
++  size_t k = 0;
++  if (endian == 1) for (; k + 2 <= n; k += 2) { o[k] = i[k + 1]; o[k + 1] = i[k]; }
++  else if (endian == 2) for (; k + 4 <= n; k += 4) { o[k] = i[k + 3]; o[k + 1] = i[k + 2]; o[k + 2] = i[k + 1]; o[k + 3] = i[k]; }
++  else if (endian == 3) for (; k + 4 <= n; k += 4) { o[k] = i[k + 2]; o[k + 1] = i[k + 3]; o[k + 2] = i[k]; o[k + 3] = i[k + 1]; }
++  if (k < n) std::memcpy(o + k, i + k, n - k);
++}
++
++inline uint32_t Log2Bytes(uint32_t bpb) { return bpb >= 16 ? 4 : bpb >= 8 ? 3 : bpb >= 4 ? 2 : bpb >= 2 ? 1 : 0; }
++
++// The bytes of guest memory a tiled bw x bh block image really covers (the SDK's GetTiledAddressUpperBound2D): the fetch
++// constant's base size is smaller (608x672 DXT3: 420 KB, the data reaches 470 KB), so late writes to the tail were missed.
++inline uint32_t TiledExtentBytes(uint32_t bw, uint32_t bh, uint32_t stride_blocks, uint32_t bpb) {
++  const uint32_t l = Log2Bytes(bpb);
++  if (!bw || !bh) return 0;
++  const uint32_t y = (bh - 1) & ~31u, x = (bw - 1) & ~31u;
++  return TiledCol(x, y, l, TiledRow(y, stride_blocks, l)) + (l == 0 ? 0xA00u : l == 1 ? 0xC00u : 0x400u << l);
++}
++
++// Tiled: block (x, y) of a bw x bh block image is at the 32x32 block tile layout of a stride_blocks wide surface.
++inline void DetileBlocks(uint8_t* dst, const uint8_t* src, uint32_t bw, uint32_t bh, uint32_t stride_blocks, uint32_t bpb, uint32_t endian) {
++  const uint32_t l = Log2Bytes(bpb);
++  for (uint32_t y = 0; y < bh; y++) {
++    const uint32_t row = TiledRow(y, stride_blocks, l);
++    for (uint32_t x = 0; x < bw; x++) SwapCopy(endian, dst + (size_t(y) * bw + x) * bpb, src + size_t(TiledCol(x, y, l, row) >> l) * bpb, bpb);
++  }
++}
++
++// Linear: rows of stride_blocks blocks.
++inline void CopyLinearBlocks(uint8_t* dst, const uint8_t* src, uint32_t bw, uint32_t bh, uint32_t stride_blocks, uint32_t bpb, uint32_t endian) {
++  for (uint32_t y = 0; y < bh; y++) SwapCopy(endian, dst + size_t(y) * bw * bpb, src + size_t(y) * stride_blocks * bpb, size_t(bw) * bpb);
++}
++
++}  // namespace gh_tex
 diff --git b/switch/eden-shot.ps1 a/switch/eden-shot.ps1
 index e9574be..b157d95 100644
 --- b/switch/eden-shot.ps1
@@ -916,11 +1749,56 @@ index e9574be..b157d95 100644
          if (-not $target -and $wins.Count -gt 0) { $target = $wins[0] }
          foreach ($key in $schedule[$t]) {
              if (-not $target) { Write-Output ("{0}s: key {1}: no game window" -f $t, $key); continue }
+diff --git b/switch/host/include/rex/input/nx/nx_input_driver.h a/switch/host/include/rex/input/nx/nx_input_driver.h
+index bdace6e..1dd10dd 100644
+--- b/switch/host/include/rex/input/nx/nx_input_driver.h
++++ a/switch/host/include/rex/input/nx/nx_input_driver.h
+@@ -32,9 +32,9 @@ class NXInputDriver final : public InputDriver {
+   };
+   void LoadSchedule();
+ 
+-  PadState pad_{};
+-  uint32_t packet_number_ = 0;
+-  uint64_t last_buttons_ = 0;
++  PadState pads_[5]{};  // handheld, No1..No4
++  uint32_t packet_number_[5]{};
++  uint64_t last_buttons_[5]{};
+   std::vector<Scheduled> schedule_;
+   uint64_t t0_tick_ = 0;
+   bool schedule_loaded_ = false;
+diff --git b/switch/host/input/alt_controls.h a/switch/host/input/alt_controls.h
+new file mode 100644
+index 0000000..1fa4d1b
+--- /dev/null
++++ a/switch/host/input/alt_controls.h
+@@ -0,0 +1,22 @@
++// gh: the alternative control scheme (the menu line "controls", "controls=std|alt" in settings.txt), on the pad the game
++// sees (Xbox names). Pure: tools/alt_controls_test.cpp checks it on the PC.
++//   right stick up   -> left trigger (the action of ZL in the standard scheme)
++//   right stick down -> left shoulder (the action of L)
++//   ZL and L3        -> right stick click (the action of R3); the left stick click (L3) is not sent any more
++//   right stick left / right, R3, L and all other buttons: as in the standard scheme
++#pragma once
++#include <cstdint>
++
++struct GhAltLatch { bool up = false, down = false; };
++
++// buttons: XInput bits. lt: the left trigger (ZL). ry: the right stick, -32768..32767, up is positive.
++inline void GhAltControls(uint16_t& buttons, bool& lt, int32_t& ry, GhAltLatch& s) {
++  constexpr uint16_t kL3 = 0x0040, kR3 = 0x0080, kLB = 0x0100;
++  constexpr int32_t kOn = 16384, kOff = 11500;  // half of the way to press, about a third to release
++  s.up = ry > (s.up ? kOff : kOn);
++  s.down = ry < -(s.down ? kOff : kOn);
++  const bool r3 = lt || (buttons & (kL3 | kR3));
++  buttons = uint16_t((buttons & ~(kL3 | kR3)) | (r3 ? kR3 : 0) | (s.down ? kLB : 0));
++  lt = s.up;
++  ry = 0;
++}
 diff --git b/switch/host/input/nx_input_driver.cpp a/switch/host/input/nx_input_driver.cpp
-index 72abc5d..5c77bb5 100644
+index 72abc5d..8861262 100644
 --- b/switch/host/input/nx_input_driver.cpp
 +++ a/switch/host/input/nx_input_driver.cpp
-@@ -3,14 +3,91 @@
+@@ -3,24 +3,272 @@
  #include <cstdio>
  #include <cstdlib>
  #include <cstring>
@@ -930,19 +1808,90 @@ index 72abc5d..5c77bb5 100644
  #include <rex/logging.h>
  
 +#include "../../../src/cheats_config.h"  // gh: GhCheatFlags, GhCheatParseLine, GhCheatFormat
++#include "alt_controls.h"                // gh: GhAltControls
 +
 +// gh: the settings menu drawn by the deko3d backend (src/gpu/deko3d_backend.cpp) reads these.
 +extern "C" {
 +volatile int rex_nx_menu_open = 0;    // 1 while the menu is up: the game sees a neutral pad
-+volatile int rex_nx_menu_cursor = 0;  // 0 resume, 1 fps, 2 sound, 3 overlay, 4-7 cheats
++volatile int rex_nx_menu_cursor = 0;  // main page: 0 resume, 1 fps, 2 sound, 3 overlay, 4 hatching, 5 start level, 6 go to level, 7 cheats, 8 mods; cheats page: 0-3 cheats, 4 back; mods page: one line per mod, then back
++volatile int rex_nx_menu_page = 0;    // 0 main, 1 cheats, 2 mods
 +volatile int rex_nx_show_fps = 1;     // the fps number in the on-screen strip
 +volatile int rex_nx_sound = 1;       // the audio output (audout driver, src/nx_audout_driver.h) plays; 0 = silence
 +volatile int rex_nx_overlay = 1;     // the on-screen strip (version + fps) is drawn; 0 = hidden
++volatile int rex_nx_hatching = 1;     // the pencil hatching on the sprites (deko3d backend); 0 = off
++// The data mods (sdmc:/switch/gh/mods/<id>/, src/sprite_mod.h). The deko3d backend finds them at the start and
++// registers them here, the highest priority first; "mod.<id>=0|1" in settings.txt holds each switch (a new mod is on).
++volatile int rex_nx_mod_epoch = 0;  // rises at every change of a mod switch: the backend looks its replacements up again
++struct NxMod {
++  char id[32];
++  char name[64];
++  char description[200];
++  char info[64];  // "v<version> by <author>"
++  int on;
++};
++// ponytail: fixed tables (32 ids known from settings.txt, 16 mods in the menu); a mod beyond that is not loaded.
++static NxMod g_mods[32];
++static int g_mod_total = 0;
++static int g_mod_reg[16];
++static int g_mod_count = 0;
++static NxMod* NxFindMod(const char* id, bool add) {
++  for (int i = 0; i < g_mod_total; i++)
++    if (std::strcmp(g_mods[i].id, id) == 0) return &g_mods[i];
++  if (!add || g_mod_total >= 32) return nullptr;
++  NxMod& m = g_mods[g_mod_total++];
++  std::snprintf(m.id, sizeof(m.id), "%s", id);
++  m.name[0] = m.description[0] = m.info[0] = 0;
++  m.on = 1;
++  return &m;
++}
++void rex_nx_load_settings(void);
++int rex_nx_mod_count(void) { return g_mod_count; }
++const char* rex_nx_mod_name(int i) { return i >= 0 && i < g_mod_count ? g_mods[g_mod_reg[i]].name : ""; }
++const char* rex_nx_mod_description(int i) { return i >= 0 && i < g_mod_count ? g_mods[g_mod_reg[i]].description : ""; }
++const char* rex_nx_mod_info(int i) { return i >= 0 && i < g_mod_count ? g_mods[g_mod_reg[i]].info : ""; }
++int rex_nx_mod_on(int i) { return i >= 0 && i < g_mod_count ? g_mods[g_mod_reg[i]].on : 0; }
++// Returns the mod's number (its place in the menu and its priority), or -1 when the table is full.
++int rex_nx_register_mod(const char* id, const char* name, const char* description, const char* info) {
++  rex_nx_load_settings();
++  NxMod* m = g_mod_count < 16 ? NxFindMod(id, true) : nullptr;
++  if (!m) return -1;
++  std::snprintf(m->name, sizeof(m->name), "%s", name);
++  std::snprintf(m->description, sizeof(m->description), "%s", description);
++  std::snprintf(m->info, sizeof(m->info), "%s", info);
++  g_mod_reg[g_mod_count] = int(m - g_mods);
++  return g_mod_count++;
++}
++// The 4-player story mod (src/story4p.cpp) is the built-in mod "4players", the first line of the mods page.
++// This is its switch as read at the start: the hooks take it once, a change in the menu acts after a restart.
++volatile int rex_nx_four_players = 1;
++// One Joy-Con held sideways: 1 = this driver turns its stick and buttons (the system reports them upright),
++// 0 = the system does it (hold type "horizontal"). "single_joycon=0|1" in settings.txt, read at the start.
++volatile int rex_nx_single_joycon = 1;
++// The command processor's sleep between two polls of a value the guest writes (WAIT_REG_MEM, sdk-edits.py), in
++// microseconds. 0.114 had 100 by default (key gpu_wait_us, no longer read): its perf lines show one wait a frame of
++// 12-16 ms (memory ..1006), so a finer poll gains at most a millisecond. "gpu_poll_us=" in settings.txt (50..1000).
++volatile int rex_nx_gpu_wait_us = 1000;
++// Frame skip (the menu, "fps_cap=60|30"): 1 = the renderer draws every second guest frame (deko3d_backend.cpp).
++volatile int rex_nx_frame_skip = 0;
++// The control scheme (the menu, "controls=std|alt"): 1 = alt_controls.h, for full pads. Read at every poll.
++volatile int rex_nx_controls_alt = 0;
 +// The cheats (src/cheats.cpp reads them live).
 +volatile int rex_nx_cheat_invincible = 0;
 +volatile int rex_nx_cheat_mp = 0;
 +volatile int rex_nx_cheat_continues = 0;
 +volatile int rex_nx_cheat_attributes = 0;
++// 0 = the normal story flow; 1..40 = a new story game starts at stage name list entry n-1 (src/cheats.cpp).
++volatile int rex_nx_start_level = 0;
++extern volatile int rex_nx_auto_clock, rex_nx_clock_max_cpu, rex_nx_clock_max_gpu, rex_nx_clock_max_mem;  // switch_nx.cpp
++volatile int rex_nx_apply_level = 0;  // Apply pressed: 1..40, the game thread takes it (src/cheats.cpp) and sets it back to 0
++// The game's own stage names (string table at guest 0x82914668, indexed by the stage byte at game state +0x3AF).
++const char* rex_nx_level_name(int n) {
++  static const char* const names[] = {"1-1", "1-2", "1-3", "2-1", "3-1", "3-vs", "3-2", "4-1", "4-2", "4-3", "5-1", "5-vs",
++                                      "5-2", "6-1", "6-2", "7-1", "7-2", "8-1", "8-2", "9-1", "9-2", "9-3", "10-1", "10-2",
++                                      "10-3", "11-1", "11-2", "12-1", "12-vs", "12-2", "13-1", "14-1", "15-1", "15-2",
++                                      "15-3", "16-1", "16-2", "17-1", "18-1", "18-2"};
++  return n >= 1 && n <= 40 ? names[n - 1] : "off";
++}
 +
 +// The settings live in sdmc:/switch/gh/settings.txt ("fps=1", "sound=1", "overlay=1", and the cheat keys
 +// "invincible=", "mp=", "continues=", "attributes=", one per line). A hand-made cheats.txt in the same folder is
@@ -957,6 +1906,7 @@ index 72abc5d..5c77bb5 100644
 +  if (g_settings_loaded) return;
 +  g_settings_loaded = true;
 +  GhCheatFlags cheats;
++  int four_legacy = -1;
 +  if (FILE* fp = std::fopen("sdmc:/switch/gh/cheats.txt", "r")) {
 +    char line[64];
 +    while (std::fgets(line, sizeof(line), fp)) GhCheatParseLine(line, cheats);
@@ -967,11 +1917,33 @@ index 72abc5d..5c77bb5 100644
 +    while (std::fgets(line, sizeof(line), fp)) {
 +      GhCheatParseLine(line, cheats);
 +      int v = 0;
-+      if (std::sscanf(line, "fps=%d", &v) == 1) rex_nx_show_fps = v != 0;
++      char mod_id[32];
++      if (std::sscanf(line, "mod.%31[^=\r\n]=%d", mod_id, &v) == 2) {
++        if (NxMod* m = NxFindMod(mod_id, true)) m->on = v != 0;
++      }
++      else if (std::sscanf(line, "fps=%d", &v) == 1) rex_nx_show_fps = v != 0;
 +      else if (std::sscanf(line, "sound=%d", &v) == 1) rex_nx_sound = v != 0;
 +      else if (std::sscanf(line, "overlay=%d", &v) == 1) rex_nx_overlay = v != 0;
++      else if (std::sscanf(line, "hatching=%d", &v) == 1) rex_nx_hatching = v != 0;
++      else if (std::sscanf(line, "single_joycon=%d", &v) == 1) rex_nx_single_joycon = v != 0;
++      else if (std::sscanf(line, "gpu_poll_us=%d", &v) == 1) rex_nx_gpu_wait_us = v < 50 ? 50 : v > 1000 ? 1000 : v;
++      else if (std::sscanf(line, "fps_cap=%d", &v) == 1) rex_nx_frame_skip = v == 30;
++      else if (std::strncmp(line, "controls=", 9) == 0) rex_nx_controls_alt = std::strncmp(line + 9, "alt", 3) == 0;
++      else if (std::sscanf(line, "four_players=%d", &v) == 1) four_legacy = v != 0;  // the key before the mods page
++      else if (std::sscanf(line, "start_level=%d", &v) == 1) rex_nx_start_level = v >= 1 && v <= 40 ? v : 0;
 +    }
 +    std::fclose(fp);
++  }
++  // The built-in mod: mod 0, before the data mods the backend registers. "mod.4players" wins over the old key.
++  NxMod* four = NxFindMod("4players", false);
++  if (!four && (four = NxFindMod("4players", true))) four->on = four_legacy >= 0 ? four_legacy : 1;
++  if (four) {
++    std::snprintf(four->name, sizeof(four->name), "4 players (RedDude)");
++    std::snprintf(four->description, sizeof(four->description),
++                  "4-player story mode. players 3 and 4 join with +. use 3 pads.");  // two menu lines of 30
++    std::snprintf(four->info, sizeof(four->info), "by RedDude. restart needed");
++    g_mod_reg[g_mod_count++] = int(four - g_mods);
++    rex_nx_four_players = four->on;
 +  }
 +  rex_nx_cheat_invincible = cheats.invincible;
 +  rex_nx_cheat_mp = cheats.mp;
@@ -987,7 +1959,14 @@ index 72abc5d..5c77bb5 100644
 +void rex_nx_save_settings(void) {
 +  FILE* fp = std::fopen(kSettingsPath, "w");
 +  if (!fp) return;
-+  std::fprintf(fp, "fps=%d\nsound=%d\noverlay=%d\n", rex_nx_show_fps, rex_nx_sound, rex_nx_overlay);
++  std::fprintf(fp, "fps=%d\nsound=%d\noverlay=%d\nstart_level=%d\n", rex_nx_show_fps, rex_nx_sound, rex_nx_overlay,
++               rex_nx_start_level);
++  std::fprintf(fp, "hatching=%d\nsingle_joycon=%d\ngpu_poll_us=%d\nfps_cap=%d\ncontrols=%s\n", rex_nx_hatching, rex_nx_single_joycon,
++               rex_nx_gpu_wait_us, rex_nx_frame_skip ? 30 : 60, rex_nx_controls_alt ? "alt" : "std");
++  for (int i = 0; i < g_mod_total; i++) std::fprintf(fp, "mod.%s=%d\n", g_mods[i].id, g_mods[i].on);
++  // The clock keys (switch_nx.cpp reads them at start): kept, so a menu save does not drop them.
++  std::fprintf(fp, "auto_clock=%d\nclock_max_cpu=%d\nclock_max_gpu=%d\nclock_max_mem=%d\n", rex_nx_auto_clock,
++               rex_nx_clock_max_cpu, rex_nx_clock_max_gpu, rex_nx_clock_max_mem);
 +  GhCheatFlags cheats;
 +  cheats.invincible = rex_nx_cheat_invincible != 0;
 +  cheats.mp = rex_nx_cheat_mp != 0;
@@ -1004,62 +1983,351 @@ index 72abc5d..5c77bb5 100644
  
  namespace {
  
-+constexpr int kMenuItems = 8;
++constexpr int kMainItems = 11, kCheatItems = 5;  // main page: resume, fps, sound, overlay, hatching, frame skip, controls, start level, go to level, cheats, mods; cheats page: 4 cheats, back
++int PageItems() {
++  return rex_nx_menu_page == 1 ? kCheatItems : rex_nx_menu_page == 2 ? g_mod_count + 1 : kMainItems;  // mods page: the mods, back
++}
++constexpr uint64_t kRepeatDelayNs = 400000000ull, kRepeatNs = 120000000ull;  // D-pad left/right repeat
 +bool g_combo_prev = false;
++int g_menu_open_logged = 0;
 +bool g_neutral = false;  // neutral pad for the game until every button is released
++int g_rep_dir = 0;
++uint64_t g_rep_next = 0;
++bool g_menu_dirty = false;  // a value changed and is not saved yet
 +uint16_t g_prev_all = 0;
 +
++// One menu action on the current item. dir = -1 (left, previous) or +1 (right, next); confirm = the A button.
++// Switches flip on left, right and confirm; start level steps by dir and wraps 0..40 (0 = off); resume, cheats and
++// back act on confirm only. Returns true when a value changed (the caller saves).
++bool MenuChange(int dir, bool confirm) {
++  volatile int& c = rex_nx_menu_cursor;
++  auto flip = [](volatile int& v) { v = !v; return true; };
++  if (rex_nx_menu_page == 0) {
++    if (c == 0) { if (confirm) rex_nx_menu_open = 0; return false; }
++    if (c == 1) return flip(rex_nx_show_fps);
++    if (c == 2) return flip(rex_nx_sound);
++    if (c == 3) return flip(rex_nx_overlay);
++    if (c == 4) return flip(rex_nx_hatching);
++    if (c == 5) return flip(rex_nx_frame_skip);
++    if (c == 6) return flip(rex_nx_controls_alt);
++    if (c == 7) {
++      rex_nx_start_level = (rex_nx_start_level + dir + 41) % 41;
++      return true;
++    }
++    if (c == 8) {  // go to level: the game thread writes the stage byte (src/cheats.cpp)
++      if (confirm && rex_nx_start_level) { rex_nx_apply_level = rex_nx_start_level; rex_nx_menu_open = 0; }
++      return false;
++    }
++    if (confirm) { rex_nx_menu_page = c == 9 ? 1 : 2; c = 0; }  // cheats, mods
++    return false;
++  }
++  if (rex_nx_menu_page == 1) {
++    if (c == 0) return flip(rex_nx_cheat_invincible);
++    if (c == 1) return flip(rex_nx_cheat_mp);
++    if (c == 2) return flip(rex_nx_cheat_continues);
++    if (c == 3) return flip(rex_nx_cheat_attributes);
++    if (confirm) { rex_nx_menu_page = 0; c = 9; }  // back
++    return false;
++  }
++  // The mods page: one switch per mod. The switch first, then the epoch (the renderer looks up at a new epoch).
++  if (c < g_mod_count) {
++    NxMod& m = g_mods[g_mod_reg[c]];
++    m.on = !m.on;
++    rex_nx_mod_epoch = rex_nx_mod_epoch + 1;
++    return true;
++  }
++  if (confirm) { rex_nx_menu_page = 0; c = 10; }  // back
++  return false;
++}
++
++// Five pad sources: 0 = the console itself (handheld, Joy-Cons on the rails), 1..4 = controllers No1..No4. Each
++// connected source is one device (kPad + source); the input system gives guest users 0..3 to the first four that
++// connect. A controller is a Pro Controller, a Joy-Con pair or one Joy-Con held sideways.
  constexpr DeviceId kPad = static_cast<DeviceId>(0x4E580000);  // "NX"
++constexpr int kSources = 5;
++constexpr HidNpadIdType kNpad[kSources] = {HidNpadIdType_Handheld, HidNpadIdType_No1, HidNpadIdType_No2,
++                                           HidNpadIdType_No3, HidNpadIdType_No4};
++
++int Source(DeviceId id) {
++  const uint64_t i = static_cast<uint64_t>(id) - static_cast<uint64_t>(kPad);
++  return i < kSources ? int(i) : -1;
++}
++bool Connected(int source) { return hidGetNpadStyleSet(kNpad[source]) != 0; }
++// The pad that owns the menu and pad.txt: the first connected source (the handheld when nothing is connected).
++int Primary() {
++  for (int i = 0; i < kSources; i++)
++    if (Connected(i)) return i;
++  return 0;
++}
  
- // Positional mapping: the Switch's B/A/Y/X sit where the 360's A/B/X/Y sit.
-@@ -52,6 +129,7 @@ X_STATUS NXInputDriver::Setup() {
-   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-   padInitializeDefault(&pad_);
-   REXLOG_INFO("[nx] input: libnx pad (handheld / Joy-Con pair / Pro Controller) as gamepad 0");
+-// Positional mapping: the Switch's B/A/Y/X sit where the 360's A/B/X/Y sit.
++// Switch A (east) = Xbox A (accept), Switch B (south) = Xbox B (cancel). Y/X stay positional (west = Xbox X, north = Xbox Y).
+ struct ButtonMap {
+   uint64_t nx;
+   uint16_t x360;
+ };
+ constexpr ButtonMap kButtons[] = {
+-    {HidNpadButton_B, X_INPUT_GAMEPAD_A},
+-    {HidNpadButton_A, X_INPUT_GAMEPAD_B},
++    {HidNpadButton_A, X_INPUT_GAMEPAD_A},
++    {HidNpadButton_B, X_INPUT_GAMEPAD_B},
+     {HidNpadButton_Y, X_INPUT_GAMEPAD_X},
+     {HidNpadButton_X, X_INPUT_GAMEPAD_Y},
+     {HidNpadButton_Plus, X_INPUT_GAMEPAD_START},
+@@ -35,6 +283,85 @@ constexpr ButtonMap kButtons[] = {
+     {HidNpadButton_Right, X_INPUT_GAMEPAD_DPAD_RIGHT},
+ };
+ 
++// 1 = a left Joy-Con alone, 2 = a right Joy-Con alone (held sideways), 0 = a full pad.
++// A Joy-Con alone reports the style JoyLeft / JoyRight, or the style JoyDual with one half connected.
++int Single(uint32_t style, uint32_t attributes) {
++  if (style & (HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadHandheld)) return 0;
++  if (style & HidNpadStyleTag_NpadJoyDual) {
++    const bool l = attributes & HidNpadAttribute_IsLeftConnected, r = attributes & HidNpadAttribute_IsRightConnected;
++    return l == r ? 0 : l ? 1 : 2;
++  }
++  return (style & HidNpadStyleTag_NpadJoyLeft) ? 1 : (style & HidNpadStyleTag_NpadJoyRight) ? 2 : 0;
++}
++
++// One Joy-Con held sideways (the rail up) as a whole pad, in the bits of a full pad:
++//   stick = the left stick (and the D-pad, for the menu); the four buttons by their place, as on a full pad
++//   (right = A, bottom = B, left = Y, top = X); SL / SR = L / R; the two end buttons = ZL, ZR;
++//   - (left Joy-Con) or + (right Joy-Con) = +; the stick click = -.
++// `turn`: the system reports the Joy-Con upright, so the stick and the buttons are turned here.
++uint64_t SingleToFull(int single, bool turn, uint64_t raw, HidAnalogStickState& stick) {
++  struct M { uint64_t from, to; };
++  static constexpr M kLeft[] = {{HidNpadButton_Left, HidNpadButton_B}, {HidNpadButton_Down, HidNpadButton_A},
++                                {HidNpadButton_Up, HidNpadButton_Y},   {HidNpadButton_Right, HidNpadButton_X}};
++  static constexpr M kRight[] = {{HidNpadButton_A, HidNpadButton_B}, {HidNpadButton_X, HidNpadButton_A},
++                                 {HidNpadButton_B, HidNpadButton_Y}, {HidNpadButton_Y, HidNpadButton_X}};
++  uint64_t out = 0;
++  if (turn) {
++    for (const M& m : single == 1 ? kLeft : kRight)
++      if (raw & m.from) out |= m.to;
++    const int32_t x = stick.x, y = stick.y;
++    stick.x = single == 1 ? -y : y;
++    stick.y = single == 1 ? x : -x;
++  } else {
++    out = raw & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y);
++  }
++  if (raw & (HidNpadButton_Plus | HidNpadButton_Minus)) out |= HidNpadButton_Plus;
++  if (raw & (HidNpadButton_StickL | HidNpadButton_StickR)) out |= HidNpadButton_Minus;
++  if (raw & HidNpadButton_AnySL) out |= HidNpadButton_L;
++  if (raw & HidNpadButton_AnySR) out |= HidNpadButton_R;
++  if (raw & (HidNpadButton_L | HidNpadButton_R)) out |= HidNpadButton_ZL;
++  if (raw & (HidNpadButton_ZL | HidNpadButton_ZR)) out |= HidNpadButton_ZR;
++  constexpr int32_t kDir = 16000;  // of 32767: the stick as a D-pad
++  if (stick.x > kDir) out |= HidNpadButton_Right;
++  if (stick.x < -kDir) out |= HidNpadButton_Left;
++  if (stick.y > kDir) out |= HidNpadButton_Up;
++  if (stick.y < -kDir) out |= HidNpadButton_Down;
++  return out;
++}
++
++// "[nx] pads:" in gh_log.txt, at the start and at every change: what the console reports for each source.
++void LogPads() {
++  static uint32_t last[kSources] = {~0u};
++  uint32_t now[kSources];
++  bool same = true;
++  for (int i = 0; i < kSources; i++) {
++    now[i] = hidGetNpadStyleSet(kNpad[i]) & 0xFFFF;
++    if (now[i] & HidNpadStyleTag_NpadJoyDual) {  // which halves: the attributes, in the high half
++      HidNpadJoyDualState st{};
++      if (hidGetNpadStatesJoyDual(kNpad[i], &st, 1)) now[i] |= (st.attributes & 0xFFFF) << 16;
++    }
++    same = same && now[i] == last[i];
++  }
++  if (same) return;
++  int player = 0;
++  for (int i = 0; i < kSources; i++) {
++    last[i] = now[i];
++    const uint32_t st = now[i] & 0xFFFF, attributes = now[i] >> 16;
++    const int single = Single(st, attributes);
++    const char* kind = !st ? "not connected"
++                       : single == 1 ? "left Joy-Con, sideways"
++                       : single == 2 ? "right Joy-Con, sideways"
++                       : (st & HidNpadStyleTag_NpadHandheld) ? "handheld"
++                       : (st & HidNpadStyleTag_NpadFullKey) ? "Pro Controller"
++                       : (st & HidNpadStyleTag_NpadJoyDual) ? "Joy-Con pair" : "other";
++    if (st) player++;
++    std::printf("[nx] pads: source %d (%s): style 0x%X attributes 0x%X, %s%s\n", i, i ? "controller" : "console", st,
++                attributes, kind, st ? (player == 1 ? ", first in order (owns the menu)" : "") : "");
++  }
++  std::printf("[nx] pads: %d connected; the game gives its pads 1-4 in the order of connection\n", player);
++  std::fflush(stdout);
++}
++
+ int16_t ClampStick(int32_t v) {
+   if (v > 32767) v = 32767;
+   if (v < -32767) v = -32767;
+@@ -49,23 +376,33 @@ NXInputDriver::NXInputDriver(rex::ui::Window* window, size_t window_z_order)
+ NXInputDriver::~NXInputDriver() = default;
+ 
+ X_STATUS NXInputDriver::Setup() {
+-  padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+-  padInitializeDefault(&pad_);
+-  REXLOG_INFO("[nx] input: libnx pad (handheld / Joy-Con pair / Pro Controller) as gamepad 0");
 +  rex_nx_load_settings();
++  padConfigureInput(4, HidNpadStyleSet_NpadStandard);  // Pro Controller, handheld, Joy-Con pair, one Joy-Con
++  hidSetNpadJoyHoldType(rex_nx_single_joycon ? HidNpadJoyHoldType_Vertical : HidNpadJoyHoldType_Horizontal);
++  for (int i = 0; i < kSources; i++) padInitialize(&pads_[i], kNpad[i]);
++  REXLOG_INFO("[nx] input: handheld, then controllers 1-4 (Pro Controller / Joy-Con pair / one Joy-Con sideways); "
++              "the first four are gamepads 0-3");
    return X_STATUS_SUCCESS;
  }
  
-@@ -170,13 +248,58 @@ X_RESULT NXInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+ void NXInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
+-  DeviceInfo info;
+-  info.id = kPad;
+-  info.name = "Switch pad";
+-  info.synthetic = false;
+-  out.push_back(info);
++  static const char* const names[kSources] = {"Switch handheld", "Switch pad 1", "Switch pad 2", "Switch pad 3",
++                                              "Switch pad 4"};
++  LogPads();
++  const int primary = Primary();
++  for (int i = 0; i < kSources; i++) {
++    if (i != primary && !Connected(i)) continue;
++    DeviceInfo info;
++    info.id = static_cast<DeviceId>(static_cast<uint64_t>(kPad) + i);
++    info.name = names[i];
++    info.synthetic = false;
++    out.push_back(info);
++  }
+ }
+ 
+ X_RESULT NXInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags, X_INPUT_CAPABILITIES* out_caps) {
+   (void)flags;
+-  if (id != kPad) {
++  if (Source(id) < 0) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+   if (out_caps) {
+@@ -137,15 +474,40 @@ void NXInputDriver::LoadSchedule() {
+ }
+ 
+ X_RESULT NXInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+-  if (id != kPad) {
++  const int source = Source(id);
++  if (source < 0) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
++  const bool primary = source == Primary();  // the menu and pad.txt belong to this pad only
++  if (!primary && !Connected(source)) {
++    return X_ERROR_DEVICE_NOT_CONNECTED;
++  }
++  PadState& pad_ = pads_[source];
+   if (!schedule_loaded_) LoadSchedule();
+   padUpdate(&pad_);
+   uint64_t held = padGetButtons(&pad_);
++  HidAnalogStickState left = padGetStickPos(&pad_, 0);
++  HidAnalogStickState right = padGetStickPos(&pad_, 1);
++  const int single = Single(padGetStyleSet(&pad_), padGetAttributes(&pad_));
++  if (single) {
++    static uint64_t raw_prev[kSources];
++    static int raw_logs = 0;
++    if (held != raw_prev[source] && held && raw_logs < 24) {  // the first presses: what the console reports
++      raw_logs++;
++      std::printf("[nx] pads: source %d (%s Joy-Con) raw buttons 0x%llX stick %d,%d / %d,%d\n", source,
++                  single == 1 ? "left" : "right", (unsigned long long)held, left.x, left.y, right.x, right.y);
++      std::fflush(stdout);
++    }
++    raw_prev[source] = held;
++    left.x += right.x;  // one stick: the other reads 0
++    left.y += right.y;
++    right = HidAnalogStickState{};
++    const bool dual_half = padGetStyleSet(&pad_) & HidNpadStyleTag_NpadJoyDual;  // always reported upright
++    held = SingleToFull(single, dual_half || rex_nx_single_joycon != 0, held, left);
++  }
+   uint16_t scheduled = 0;
+   bool scheduled_lt = false, scheduled_rt = false;
+-  if (!schedule_.empty()) {
++  if (primary && !schedule_.empty()) {
+     const uint64_t now = armGetSystemTick();
+     for (Scheduled& s : schedule_) {
+       if (now >= s.start_tick && now < s.end_tick) {
+@@ -162,39 +524,116 @@ X_RESULT NXInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+     }
+     if (scheduled || scheduled_lt || scheduled_rt) held ^= 0x8000000000000000ull;  // a change: a new packet
+   }
+-  const HidAnalogStickState left = padGetStickPos(&pad_, 0);
+-  const HidAnalogStickState right = padGetStickPos(&pad_, 1);
+   if (out_state) {
+     std::memset(out_state, 0, sizeof(*out_state));
+     uint16_t buttons = 0;
      for (const ButtonMap& m : kButtons) {
        if (held & m.nx) buttons |= m.x360;
      }
 -    out_state->gamepad.buttons = buttons | scheduled;
+-    out_state->gamepad.left_trigger = (held & HidNpadButton_ZL) || scheduled_lt ? 0xFF : 0;
++    // gh: the alternative scheme, for a full pad (one Joy-Con has no right stick). The menu keys are not in it.
++    bool lt = held & HidNpadButton_ZL;
++    int32_t ry = right.y;
++    if (rex_nx_controls_alt && !single) {
++      static GhAltLatch latch[kSources];
++      GhAltControls(buttons, lt, ry, latch[source]);
++      held ^= (latch[source].up ? 1ull << 61 : 0) ^ (latch[source].down ? 1ull << 62 : 0);  // a change: a new packet
++    }
 +    uint16_t all = buttons | scheduled;
-+    bool neutral_now = false;
-+    {
-+      // gh: + and - together (Start and Back) open and close the settings menu; each alone goes to the game.
-+      // While the menu is up, and until all buttons are released after it, the game gets a neutral pad.
++    bool neutral_now = g_neutral || rex_nx_menu_open;  // the other pads are neutral under the menu too
++    if (primary) {
++      // gh: + and - together (Start and Back) open and close the settings menu; each button alone goes to the game.
++      // L3 and R3 are plain game buttons (the game uses them). While the menu is up, and until all buttons are
++      // released after it, the game gets a neutral pad.
++      const uint64_t now_tick = armGetSystemTick();
 +      const bool combo = (all & X_INPUT_GAMEPAD_START) && (all & X_INPUT_GAMEPAD_BACK);
 +      if (combo && !g_combo_prev) {
 +        rex_nx_menu_open = !rex_nx_menu_open;
 +        rex_nx_menu_cursor = 0;
++        rex_nx_menu_page = 0;
 +        g_neutral = true;
-+        std::printf("[nx] menu: %s (start+back)\n", rex_nx_menu_open ? "open" : "closed");
-+        std::fflush(stdout);
 +      }
 +      g_combo_prev = combo;
 +      if (rex_nx_menu_open) {
 +        const uint16_t pressed = all & ~g_prev_all;
-+        if (pressed & X_INPUT_GAMEPAD_DPAD_UP) rex_nx_menu_cursor = (rex_nx_menu_cursor + kMenuItems - 1) % kMenuItems;
-+        if (pressed & X_INPUT_GAMEPAD_DPAD_DOWN) rex_nx_menu_cursor = (rex_nx_menu_cursor + 1) % kMenuItems;
-+        if (pressed & X_INPUT_GAMEPAD_B) {  // the Switch A button (right) confirms
-+          if (rex_nx_menu_cursor == 0) rex_nx_menu_open = 0;
-+          else if (rex_nx_menu_cursor == 1) rex_nx_show_fps = !rex_nx_show_fps;
-+          else if (rex_nx_menu_cursor == 2) rex_nx_sound = !rex_nx_sound;
-+          else if (rex_nx_menu_cursor == 3) rex_nx_overlay = !rex_nx_overlay;
-+          else if (rex_nx_menu_cursor == 4) rex_nx_cheat_invincible = !rex_nx_cheat_invincible;
-+          else if (rex_nx_menu_cursor == 5) rex_nx_cheat_mp = !rex_nx_cheat_mp;
-+          else if (rex_nx_menu_cursor == 6) rex_nx_cheat_continues = !rex_nx_cheat_continues;
-+          else rex_nx_cheat_attributes = !rex_nx_cheat_attributes;
-+          if (rex_nx_menu_cursor) rex_nx_save_settings();
-+          std::printf("[nx] menu: item %d confirmed: fps %d, sound %d, overlay %d, cheats %d%d%d%d\n",
-+                      rex_nx_menu_cursor, rex_nx_show_fps, rex_nx_sound, rex_nx_overlay, rex_nx_cheat_invincible,
-+                      rex_nx_cheat_mp, rex_nx_cheat_continues, rex_nx_cheat_attributes);
++        const int max_cursor = PageItems() - 1;
++        if (pressed & X_INPUT_GAMEPAD_DPAD_UP) rex_nx_menu_cursor = (rex_nx_menu_cursor + max_cursor) % (max_cursor + 1);
++        if (pressed & X_INPUT_GAMEPAD_DPAD_DOWN) rex_nx_menu_cursor = (rex_nx_menu_cursor + 1) % (max_cursor + 1);
++        // D-pad left / right change the value (left = previous, right = next, wrap around); held, they repeat.
++        const int dir = ((all & X_INPUT_GAMEPAD_DPAD_RIGHT) ? 1 : 0) - ((all & X_INPUT_GAMEPAD_DPAD_LEFT) ? 1 : 0);
++        bool changed = false;
++        if (dir != g_rep_dir) {
++          g_rep_dir = dir;
++          g_rep_next = now_tick + armNsToTicks(kRepeatDelayNs);
++          if (dir) changed = MenuChange(dir, false);
++        } else if (dir && now_tick >= g_rep_next) {
++          g_rep_next = now_tick + armNsToTicks(kRepeatNs);
++          changed = MenuChange(dir, false);
++        }
++        if (pressed & X_INPUT_GAMEPAD_A) changed |= MenuChange(1, true);  // the Switch A button confirms
++        if (changed) {
++          g_menu_dirty = true;
++          std::printf("[nx] menu: page %d item %d: fps %d, sound %d, overlay %d, cheats %d%d%d%d, start level %s\n",
++                      rex_nx_menu_page, rex_nx_menu_cursor, rex_nx_show_fps, rex_nx_sound, rex_nx_overlay,
++                      rex_nx_cheat_invincible, rex_nx_cheat_mp, rex_nx_cheat_continues, rex_nx_cheat_attributes,
++                      rex_nx_level_name(rex_nx_start_level));
 +          std::fflush(stdout);
 +        }
-+        if (pressed & X_INPUT_GAMEPAD_A) rex_nx_menu_open = 0;  // the Switch B button (bottom) goes back
++        if (pressed & X_INPUT_GAMEPAD_B) {  // the Switch B button goes back
++          if (rex_nx_menu_page) {
++            rex_nx_menu_cursor = rex_nx_menu_page == 1 ? 9 : 10;  // the cheats and mods lines
++            rex_nx_menu_page = 0;
++          } else {
++            rex_nx_menu_open = 0;
++          }
++        }
 +        g_neutral = true;
++      }
++      if (!rex_nx_menu_open) g_rep_dir = 0;
++      // Write settings.txt once the D-pad is released (not on every repeat step) or when the menu closes.
++      if (g_menu_dirty && (!rex_nx_menu_open || g_rep_dir == 0)) {
++        g_menu_dirty = false;
++        rex_nx_save_settings();
++      }
++      if (rex_nx_menu_open != g_menu_open_logged) {
++        g_menu_open_logged = rex_nx_menu_open;
++        std::printf("[nx] menu: %s\n", rex_nx_menu_open ? "open" : "closed");
++        std::fflush(stdout);
 +      }
 +      g_prev_all = all;
 +      if (g_neutral && !all && !rex_nx_menu_open) g_neutral = false;
@@ -1068,28 +2336,56 @@ index 72abc5d..5c77bb5 100644
 +    if (neutral_now) {
 +      all = 0;
 +      scheduled_lt = scheduled_rt = false;
++      lt = false;
 +      held &= ~(uint64_t(HidNpadButton_ZL) | uint64_t(HidNpadButton_ZR));
 +    }
 +    out_state->gamepad.buttons = all;
-     out_state->gamepad.left_trigger = (held & HidNpadButton_ZL) || scheduled_lt ? 0xFF : 0;
++    out_state->gamepad.left_trigger = lt || scheduled_lt ? 0xFF : 0;
      out_state->gamepad.right_trigger = (held & HidNpadButton_ZR) || scheduled_rt ? 0xFF : 0;
 -    out_state->gamepad.thumb_lx = ClampStick(left.x);
 -    out_state->gamepad.thumb_ly = ClampStick(left.y);
 -    out_state->gamepad.thumb_rx = ClampStick(right.x);
 -    out_state->gamepad.thumb_ry = ClampStick(right.y);
+-    if (held != last_buttons_) {
+-      packet_number_++;
+-      last_buttons_ = held;
 +    out_state->gamepad.thumb_lx = neutral_now ? 0 : ClampStick(left.x);
 +    out_state->gamepad.thumb_ly = neutral_now ? 0 : ClampStick(left.y);
 +    out_state->gamepad.thumb_rx = neutral_now ? 0 : ClampStick(right.x);
-+    out_state->gamepad.thumb_ry = neutral_now ? 0 : ClampStick(right.y);
-     if (held != last_buttons_) {
-       packet_number_++;
-       last_buttons_ = held;
++    out_state->gamepad.thumb_ry = neutral_now ? 0 : ClampStick(ry);
++    if (held != last_buttons_[source]) {
++      packet_number_[source]++;
++      last_buttons_[source] = held;
+     }
+-    out_state->packet_number = packet_number_;
++    out_state->packet_number = packet_number_[source];
+   }
+   return X_ERROR_SUCCESS;
+ }
+ 
+ X_RESULT NXInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
+   (void)vibration;
+-  return id == kPad ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
++  return Source(id) >= 0 ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
+ X_RESULT NXInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke) {
+   (void)flags;
+   (void)out_keystroke;
+-  return id == kPad ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
++  return Source(id) >= 0 ? X_ERROR_EMPTY : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
+ }  // namespace rex::input::nx
 diff --git b/switch/host/switch_nx.cpp a/switch/host/switch_nx.cpp
-index 13597a8..ed00124 100644
+index 13597a8..25bf48d 100644
 --- b/switch/host/switch_nx.cpp
 +++ a/switch/host/switch_nx.cpp
-@@ -13,6 +13,9 @@
+@@ -11,8 +11,12 @@
  
+ #include <switch.h>
+ 
++#include "../clock_governor.h"
  #include "gh_version.h"  // written by switch/build.sh: GH_VERSION, GH_BUILD_UTC
  
 +// The version the deko3d backend prints on screen (src/gpu/deko3d_backend.cpp, overlay strip).
@@ -1098,7 +2394,226 @@ index 13597a8..ed00124 100644
  extern "C" {
  // libnx's own exit (init.c): __appExit (userAppExit, then the services), then the function from
  // envGetExitFuncPtr. No static destructors.
-@@ -149,7 +152,12 @@ struct NxThread {
+@@ -48,8 +52,22 @@ const char* const kDataDir = "sdmc:/switch/gh";
+ Thread log_flush_thread;
+ volatile bool log_flush_running = false;
+ 
+-// CPU 1785 MHz (the highest), GPU 768 MHz (docked's rate), memory 1600 MHz, as the Xbox ports do.
+-// The old rates come back on exit.
++// Automatic clocks (switch/clock_governor.h, adapted from the HCU port's governor). settings.txt:
++//   auto_clock=1 (default; 0 = fixed at the maximum, the old behaviour), clock_max_cpu=1785, clock_max_gpu=768,
++//   clock_max_mem=1600 (MHz; 0 or unset = these defaults; a larger value is cut to them, a smaller one snaps down to a
++//   pcv table rate). With auto_clock the CPU and GPU start on the first rung of a handheld or docked ladder and go up
++//   when the game loses frames (swaps counted in the SDK's command processor, sdk-edits.py) and down after calm; the
++//   memory is set once to its maximum. Every rate is capped by the limits before it is set. The old rates come back on
++//   exit and in the crash handler.
++extern "C" {
++volatile uint64_t rex_nx_swaps = 0;  // guest swaps (frames), counted by the SDK's command processor
++// The [dk] perf line (deko3d_backend.cpp): WAIT_REG_MEM time by kind (sdk-edits.py: 0 registers, 1 memory ..1002,
++// 2 memory ..1006, 3 other memory), the game's GPU poll (cheats.cpp) and the calls of the 4P hooks (story4p.cpp).
++volatile uint64_t rex_nx_wait_kind_ns[4] = {}, rex_nx_guest_poll_ticks = 0, rex_nx_hook_calls = 0;
++volatile int rex_nx_auto_clock = 1;  // read here, kept by the pad menu's save (nx_input_driver.cpp)
++volatile int rex_nx_clock_max_cpu = 1785, rex_nx_clock_max_gpu = 768, rex_nx_clock_max_mem = 1600;
++}
++
+ struct Clock {
+     const char* name;
+     PcvModuleId module;
+@@ -60,11 +78,22 @@ struct Clock {
+     volatile u32 set;
+ };
+ Clock clocks[] = {
+-    {"CPU", PcvModuleId_CpuBus, 1785000000},
+-    {"GPU", PcvModuleId_GPU, 768000000},
+-    {"memory", PcvModuleId_EMC, 1600000000},
++    {"CPU", PcvModuleId_CpuBus, gh_clock::kMaxCpu * 1000u},
++    {"GPU", PcvModuleId_GPU, gh_clock::kMaxGpu * 1000u},
++    {"memory", PcvModuleId_EMC, gh_clock::kMaxMem * 1000u},
+ };
+-bool clkrst_up = false;
++std::atomic<bool> clkrst_up{false};
++std::atomic<bool> gov_on{false};
++gh_clock::Limits limits = gh_clock::kDefaultLimits;  // kHz
++gh_clock::Governor gov;
++gh_clock::Ladder gov_ladder = gh_clock::ladder_for(false);
++bool gov_docked = false;
++struct GovSnap { u64 swaps, tick; };
++GovSnap gov_ring[10];  // the swap count and the time at the last 10 passes (0.1 s each): the window is one second
++int gov_n = 0;         // passes since the last rung or ladder change
++unsigned gov_pass = 0;
++bool manager = false;  // sys-clk or Horizon OC is loaded
++gh_clock::Contest contest[3];
+ 
+ // Is another process serving this name? (sys-clk's own check.)
+ bool service_running(const char* name) {
+@@ -78,16 +107,65 @@ bool service_running(const char* name) {
+     return rc == MAKERESULT(21, 4);
+ }
+ 
+-void raise_clocks() {
+-    // sys-clk and Horizon OC set the clocks themselves; fighting them froze consoles (NFSU2's port).
+-    if (service_running("sys:clk") || service_running("hoc:clk")) {
+-        std::printf("[clock] sys-clk or Horizon OC is running: the clocks are left to it\n");
+-        return;
++void read_clock_settings() {
++    if (FILE* fp = std::fopen("sdmc:/switch/gh/settings.txt", "r")) {
++        char line[64];
++        while (std::fgets(line, sizeof(line), fp)) {
++            int v = 0;
++            if (std::sscanf(line, "auto_clock=%d", &v) == 1) rex_nx_auto_clock = v != 0;
++            else if (std::sscanf(line, "clock_max_cpu=%d", &v) == 1) rex_nx_clock_max_cpu = v;
++            else if (std::sscanf(line, "clock_max_gpu=%d", &v) == 1) rex_nx_clock_max_gpu = v;
++            else if (std::sscanf(line, "clock_max_mem=%d", &v) == 1) rex_nx_clock_max_mem = v;
++        }
++        std::fclose(fp);
+     }
++    using namespace gh_clock;
++    limits.cpu = limit_from_mhz(kCpuTable, rex_nx_clock_max_cpu > 0 ? rex_nx_clock_max_cpu : 0, kMaxCpu);
++    limits.gpu = limit_from_mhz(kGpuTable, rex_nx_clock_max_gpu > 0 ? rex_nx_clock_max_gpu : 0, kMaxGpu);
++    limits.mem = limit_from_mhz(kMemTable, rex_nx_clock_max_mem > 0 ? rex_nx_clock_max_mem : 0, kMaxMem);
++    rex_nx_clock_max_cpu = limits.cpu / 1000;  // what the menu's save writes back: the values in force
++    rex_nx_clock_max_gpu = limits.gpu / 1000;
++    rex_nx_clock_max_mem = limits.mem / 1000;
++}
++
++// Sets CPU and GPU to a rung (already capped by the limits) and reads the rates back.
++void set_pair(gh_clock::Rung rung) {
++    if (!clkrst_up.load()) return;
++    const u32 want[2] = {rung.cpu * 1000u, rung.gpu * 1000u};
++    for (int i = 0; i < 2; i++) {
++        Clock& clock = clocks[i];
++        clock.wanted = want[i];
++        if (!clock.open) continue;
++        clock.set = want[i];  // before the set: keep_clocks must not put the old rate back
++        const Result rc = clkrstSetClockRate(&clock.session, want[i]);
++        u32 got = 0;
++        if (R_SUCCEEDED(clkrstGetClockRate(&clock.session, &got)) && got) clock.set = got;
++        if (R_FAILED(rc)) std::printf("[clock] %s: set to %u MHz refused (rc 0x%X)\n", clock.name, want[i] / 1000000, rc);
++    }
++}
++
++void raise_clocks() {
++    read_clock_settings();  // first: the menu's save writes these values back, also when the clocks are left alone
++    // sys-clk and Horizon OC set the clocks themselves; fighting them froze consoles (NFSU2's port). A loaded manager
++    // that is switched off or has no profile for this title sets nothing, so the governor runs; keep_clocks stops it
++    // as soon as the manager puts a rate back twice.
++    manager = service_running("sys:clk") || service_running("hoc:clk");
++    if (manager) std::printf("[clock] sys-clk or Horizon OC is loaded: the governor runs until it sets a clock itself\n");
+     if (!hosversionAtLeast(8, 0, 0) || R_FAILED(clkrstInitialize())) {
+         std::printf("[clock] no clkrst: the clocks are unchanged\n");
+         return;
+     }
++    const bool automatic = rex_nx_auto_clock != 0;
++    gov_docked = appletGetOperationMode() == AppletOperationMode_Console;
++    gov_ladder = gh_clock::ladder_for(gov_docked);
++    gov.reset(gov_ladder.count);
++    const gh_clock::Rung first = gh_clock::apply_limits(gov_ladder.rungs[0], limits);
++    clocks[0].wanted = automatic ? first.cpu * 1000u : limits.cpu * 1000u;
++    clocks[1].wanted = automatic ? first.gpu * 1000u : limits.gpu * 1000u;
++    clocks[2].wanted = limits.mem * 1000u;
++    std::printf("[clock] auto_clock=%d, limits CPU %u, GPU %u, memory %u MHz (%s, ladder %s, %d rungs)\n", automatic ? 1 : 0,
++                limits.cpu / 1000, limits.gpu / 1000, limits.mem / 1000, gov_docked ? "docked" : "handheld", gov_ladder.name,
++                gov_ladder.count);
+     clkrst_up = true;
+     for (Clock& clock : clocks) {
+         if (R_FAILED(clkrstOpenSession(&clock.session, clock.module, 3))) {
+@@ -96,7 +174,7 @@ void raise_clocks() {
+         }
+         clock.open = true;
+         clkrstGetClockRate(&clock.session, &clock.old);
+-        // Never lower a rate (docked memory, or someone else's overclock).
++        // Never lower a rate here (docked memory, or someone else's overclock). The ladders start above stock.
+         const Result rc = clock.old < clock.wanted ? clkrstSetClockRate(&clock.session, clock.wanted) : 0;
+         u32 now = 0;
+         clkrstGetClockRate(&clock.session, &now);
+@@ -104,23 +182,73 @@ void raise_clocks() {
+         std::printf("[clock] %s %u -> %u MHz%s\n", clock.name, clock.old / 1000000, now / 1000000,
+                     R_FAILED(rc) ? " (refused)" : "");
+     }
++    gov_on = automatic;
++}
++
++// 0.1 s passes (log_flush_loop). The window is the last second of swaps. Only a full second with 30 or more swaps counts
++// (a load or a menu with few frames keeps the rung). The console mode is read every 2 s: a dock change starts the other
++// ladder on its first rung.
++void govern() {
++    if (!gov_on.load()) return;
++    const GovSnap cur = {rex_nx_swaps, armGetSystemTick()};
++    const bool full = gov_n >= 10;
++    const GovSnap base = gov_ring[gov_n % 10];
++    gov_ring[gov_n % 10] = cur;
++    gov_n++;
++    const bool slow = ++gov_pass % 20 == 0;
++    if (slow) {
++        const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
++        if (docked != gov_docked) {
++            gov_docked = docked;
++            gov_ladder = gh_clock::ladder_for(docked);
++            gov.reset(gov_ladder.count);
++            gov_n = 0;
++            set_pair(gh_clock::apply_limits(gov_ladder.rungs[0], limits));
++            std::printf("[clock] auto: %s, ladder %s, rung 0 (CPU %u, GPU %u MHz)\n", docked ? "docked" : "handheld",
++                        gov_ladder.name, unsigned(clocks[0].set / 1000000), unsigned(clocks[1].set / 1000000));
++            return;
++        }
++    }
++    const u64 dticks = cur.tick - base.tick;
++    const u32 dsw = u32(cur.swaps - base.swaps);
++    if (!full || dsw < 30 || dticks == 0) return;
++    const double secs = double(dticks) / double(armGetSystemTickFreq());
++    const double lost = gh_clock::lost_frames(dsw, secs);
++    const int was = gov.rung;
++    const int to = gov.judge(slow, lost);
++    if (to == was) return;
++    set_pair(gh_clock::apply_limits(gov_ladder.rungs[to], limits));
++    gov_n = 0;  // the next judgement needs a second of the new rate
++    std::printf("[clock] auto: %.1f frames lost in %.2f s (%u swaps), ladder %s, rung %d -> %d: CPU %u, GPU %u MHz "
++                "(wait %u samples)\n", lost, secs, dsw, gov_ladder.name, was, to, unsigned(clocks[0].set / 1000000),
++                unsigned(clocks[1].set / 1000000), gov.wait);
+ }
+ 
+ // HOME, docking and sleep put the system's clocks back: set ours again.
+ void keep_clocks() {
+-    for (Clock& clock : clocks) {
++    for (int i = 0; i < 3; i++) {
++        Clock& clock = clocks[i];
+         u32 now = 0;
+-        if (clock.set == 0 || R_FAILED(clkrstGetClockRate(&clock.session, &now)) || now >= clock.set) {
+-            continue;
++        if (clock.set == 0 || R_FAILED(clkrstGetClockRate(&clock.session, &now))) continue;
++        // ponytail: a manager that holds a rate ABOVE ours is not seen here; it only undoes the governor's steps down.
++        if (manager && contest[i].lost(now < clock.set)) {
++            std::printf("[clock] sys-clk or Horizon OC holds the %s at %u MHz (ours was %u): the clocks are left to it\n",
++                        clock.name, now / 1000000, clock.set / 1000000);
++            gov_on = false;
++            for (Clock& c : clocks) c.set = 0;  // no more sets; restore_clocks still puts the old rates back once
++            return;
+         }
++        if (now >= clock.set) continue;
+         clkrstSetClockRate(&clock.session, clock.set);
+         std::printf("[clock] %s was put back to %u MHz: set to %u MHz again\n", clock.name, now / 1000000,
+                     clock.set / 1000000);
+     }
+ }
+ 
++// Exit and crash: the governor stops first, then the old rates come back. Safe to call twice and from the crash handler.
+ void restore_clocks() {
+-    if (!clkrst_up) {
++    gov_on = false;
++    if (!clkrst_up.exchange(false)) {
+         return;
+     }
+     for (Clock& clock : clocks) {
+@@ -132,7 +260,7 @@ void restore_clocks() {
+         }
+     }
+     clkrstExit();
+-    clkrst_up = false;
++    std::printf("[clock] the old clocks are back\n");
+ }
+ 
+ // libnx's exit ends here instead of returning to hbl, with the services closed. Returning to hbl
+@@ -149,7 +277,12 @@ struct NxThread {
      Handle handle;
      char name[40];
      u64 last_ticks;
@@ -1111,7 +2626,7 @@ index 13597a8..ed00124 100644
  NxThread nx_threads[64];
  Mutex nx_threads_lock;
  
-@@ -161,6 +169,7 @@ void register_thread(Thread* thread, const char* name) {
+@@ -161,6 +294,7 @@ void register_thread(Thread* thread, const char* name) {
              t.handle = thread->handle;
              std::snprintf(t.name, sizeof(t.name), "%s", name);
              t.last_ticks = 0;
@@ -1119,7 +2634,7 @@ index 13597a8..ed00124 100644
              break;
          }
      }
-@@ -188,6 +197,11 @@ void print_cpu_profile(u64 period_ticks) {
+@@ -188,6 +322,11 @@ void print_cpu_profile(u64 period_ticks) {
          const u64 delta = t.last_ticks ? ticks - t.last_ticks : 0;
          t.last_ticks = ticks;
          const unsigned pct = (unsigned)(delta * 100 / period_ticks);
@@ -1131,7 +2646,20 @@ index 13597a8..ed00124 100644
          if (pct >= 1 && n < (int)sizeof(line) - 48) {
              // Horizon time-slices only priority 0x3B (sa2-nx's notes): the priority matters.
              s32 prio = 0;
-@@ -423,7 +437,7 @@ bool pinning = true;
+@@ -317,8 +456,10 @@ void log_flush_loop(void*) {
+     const u64 start = armGetSystemTick();
+     u64 last_profile = start;
+     for (unsigned tick = 1; log_flush_running; tick++) {
+-        svcSleepThread(500'000'000LL);
+-        if (tick % 4 == 0) {
++        svcSleepThread(100'000'000LL);  // 0.1 s: the clock governor every pass, the log every 5th, the 2-s line every 20th
++        govern();
++        if (tick % 5 != 0) continue;
++        if (tick % 20 == 0) {
+             u64 used = 0;
+             svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+             const u64 now = armGetSystemTick();
+@@ -423,7 +564,7 @@ bool pinning = true;
  extern "C" void userAppInit(void) {
      open_log();
      std::set_terminate(terminate_handler);
@@ -1140,7 +2668,7 @@ index 13597a8..ed00124 100644
      AppletType type = appletGetAppletType();
      const bool application = type == AppletType_Application || type == AppletType_SystemApplication;
      std::printf("[nx] launch: %s (applet type %d)\n",
-@@ -444,6 +458,7 @@ extern "C" void userAppInit(void) {
+@@ -444,6 +585,7 @@ extern "C" void userAppInit(void) {
      envSetExitFuncPtr(end_process);
      register_thread(threadGetSelf(), "main");
      pinning = access("sdmc:/switch/gh/nopin", F_OK) != 0;
@@ -1148,7 +2676,7 @@ index 13597a8..ed00124 100644
      std::printf("[nx] thread placement %s\n", pinning ? "on (sdmc:/switch/gh/nopin turns it off)" : "off (nopin)");
      // Is the guest arena's memory as fast as malloc memory? (membench_nx.cpp, ~1 s, once.)
      rex_nx_membench();
-@@ -467,6 +482,7 @@ const Placement placements[] = {
+@@ -467,6 +609,7 @@ const Placement placements[] = {
      {"GPU VSync", 0x27, 2, 0x4},
      {"Audio Worker", 0x2A, 2, 0x4},
      {"XMA", 0x2B, 2, 0x4},
@@ -1156,11 +2684,66 @@ index 13597a8..ed00124 100644
      {"XThread", 0x3B, 1, 0x6},  // the game's other threads, time-sliced on cores 1-2
  };
  
+@@ -499,6 +642,9 @@ extern "C" void rex_nx_thread_name(void* pthread, const char* name) {
+ }
+ 
+ extern "C" void userAppExit(void) {
++    static bool done = false;  // rex_nx_quick_exit runs it before libnx's exit does
++    if (done) return;
++    done = true;
+     sampler_running = false;
+     threadWaitForExit(&sampler_thread);
+     threadClose(&sampler_thread);
+@@ -510,6 +656,27 @@ extern "C" void userAppExit(void) {
+     fsync(fileno(stdout));
+ }
+ 
++// The way out (the game's Exit, HOME -> Close), from hcu-switch 8703eba and 613eed9. A bare svcExitProcess (0.118) ends a
++// title-takeover application without the applet's Exit, and the system shows "the software was closed because an error
++// occurred" (seen on the console with HCU 0.250 and cvhd 0.272). libnx sends ISelfController::Exit only as an NSO, so it
++// is sent here. After it this thread sleeps until the system ends the process, as libnx's _appletExitProcess does: an
++// NRO's __libnx_exit returns to hbloader, which unmaps the NRO, and that aborted with live threads (2347-0024, HCU 0.400).
++// No printf after the pause: a paused thread may hold the stdout lock.
++extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why) {
++    std::printf("[nx] exit: %s: the other threads are paused, then the applet's Exit\n", why);
++    userAppExit();
++    const Handle self = threadGetCurHandle();
++    mutexLock(&nx_threads_lock);
++    for (NxThread& t : nx_threads)
++        if (t.thread && t.handle != self) svcSetThreadActivity(t.handle, ThreadActivity_Paused);
++    mutexUnlock(&nx_threads_lock);
++    const AppletType type = appletGetAppletType();
++    if ((type == AppletType_Application || type == AppletType_SystemApplication) &&
++        R_SUCCEEDED(serviceDispatch(appletGetServiceSession_SelfController(), 0)))  // ISelfController::Exit
++        for (;;) svcSleepThread(1'000'000'000);
++    __libnx_exit(0);
++}
++
+ // libnx gives a thread made without a stack size only 128 KB (every std::thread). The linker
+ // sends pthread_create's call here (CMakeLists.txt, --wrap) to raise it to 2 MB.
+ constexpr size_t min_thread_stack = 2 * 1024 * 1024;
+@@ -580,4 +747,7 @@ extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+     std::fprintf(stdout, "\n  fp 0x%016llX\n", (unsigned long long)ctx->fp.x);
+     std::fflush(stdout);
+     fsync(fileno(stdout));
++    restore_clocks();  // a crash does not run userAppExit: put the old clocks back here
++    std::fflush(stdout);
++    fsync(fileno(stdout));
+ }
 diff --git b/switch/host/ui/windowed_app_main_nx.cpp a/switch/host/ui/windowed_app_main_nx.cpp
-index ef29117..17c0c25 100644
+index ef29117..8a1db52 100644
 --- b/switch/host/ui/windowed_app_main_nx.cpp
 +++ a/switch/host/ui/windowed_app_main_nx.cpp
-@@ -58,6 +58,8 @@ int main(int argc, char* argv[]) {
+@@ -17,6 +17,8 @@
+ #include <rex/ui/window_nx.h>
+ #include <rex/ui/windowed_app.h>
+ 
++extern "C" [[noreturn]] void rex_nx_quick_exit(const char* why);  // switch_nx.cpp
++
+ namespace {
+ // Step marks in sdmc:/switch/gh/gh_log.txt (stdout), flushed at once: a crash names the step.
+ void step(const char* what) {
+@@ -58,6 +60,8 @@ int main(int argc, char* argv[]) {
        "--gpu_plugin=xenos",
        // The full XBLA licence (the SDK's default 0 made the game run as a trial: "Not available in the trial").
        "--license_mask=4294967295",
@@ -1169,6 +2752,95 @@ index ef29117..17c0c25 100644
    };
    if (deko3d) {
      defaults.push_back("--gpu_backend=deko3d");
+@@ -107,8 +111,11 @@ int main(int argc, char* argv[]) {
+       step("OnInitialize failed");
+       result = EXIT_FAILURE;
+     }
+-    app->InvokeOnDestroy();
+-    step("app destroyed");
++    // gh: no teardown. 0.111 destroyed the runtime here while the guest threads, the command processor and the log
++    // thread still ran: a data abort in the log flush and a User Break crash report on Exit (2026-11-26).
++    step("leaving without teardown");
++    std::fflush(nullptr);  // every open file, the game's included
++    rex_nx_quick_exit("the UI loop ended");
+   }
+   return result;
+ }
+diff --git b/switch/sdk-edits.py a/switch/sdk-edits.py
+index 2d937b4..a5cd8d4 100644
+--- b/switch/sdk-edits.py
++++ a/switch/sdk-edits.py
+@@ -477,6 +477,8 @@ edit('src/codegen/builders/helpers.h', [
+ ])
+ edit('src/codegen/builders/system.cpp', [
+     ('memset((void*)REX_RAW_ADDR({}), 0, 32);', 'memset((void*)REX_RAW_STORE_ADDR({}), 0, 32);'),
++    # dcbzl (128 bytes, the guest memset's zero fill): it had no mark, a texture cleared by memset stayed stale on the GPU.
++    ('memset((void*)REX_RAW_ADDR({}), 0, 128);', 'memset((void*)REX_RAW_STORE_ADDR({}), 0, 128);'),
+ ])
+ print('changed (3):', *changed, sep=NL + '  ')
+ 
+@@ -1005,6 +1007,31 @@ edit('src/filesystem/devices/host_path_file.cpp', [
+ ])
+ print('changed (20):', *changed, sep=NL + '  ')
+ 
++# gh 0.112: the poll sleep is a setting (gpu_wait_us, nx_input_driver.cpp) instead of a fixed millisecond. The first
++# edit below migrates a tree that already has the old insert, so the insert itself keeps one text (see edit()).
++NX_POLL_SLEEP_OLD = '          rex::thread::Sleep(std::chrono::milliseconds(1));' + NL
++NX_POLL_SLEEP = ('          {' + NL +
++                 '            extern volatile int rex_nx_gpu_wait_us __asm__("rex_nx_gpu_wait_us");  // nx_input_driver.cpp' + NL +
++                 '            const int nx_us = rex_nx_gpu_wait_us;' + NL +
++                 '            rex::thread::Sleep(std::chrono::microseconds(nx_us > 0 ? nx_us : 1000));' + NL +
++                 '          }' + NL)
++NX_SLEPT = '          rex_nx_wait_slept_ticks += rex::chrono::Clock::QueryHostTickCount() - nx_t0;' + NL
++edit('src/graphics/command_processor.cpp', [(NX_POLL_SLEEP_OLD + NX_SLEPT, NX_POLL_SLEEP + NX_SLEPT)], must=False)
++# The same for the wait time by kind (the [dk] perf line of the deko3d backend).
++NX_WAIT_NS = '    if (freq) cp_stats.wait_poll_ns += (rex::chrono::Clock::QueryHostTickCount() - nx_wait_start) * 1000000000ull / freq;' + NL
++NX_WAIT_LOG = '    if (nx_log_this && freq) {' + NL
++NX_WAIT_KIND_OLD = ('    if (freq) {' + NL +
++                '      extern volatile uint64_t rex_nx_wait_kind_ns[4] __asm__("rex_nx_wait_kind_ns");  // switch_nx.cpp' + NL +
++                '      const uint32_t nx_low = poll_reg_addr & 0xFF;' + NL +
++                '      const int nx_kind = !is_memory ? 0 : nx_low == 0x02 ? 1 : nx_low == 0x06 ? 2 : 3;' + NL +
++                '      rex_nx_wait_kind_ns[nx_kind] = rex_nx_wait_kind_ns[nx_kind] +' + NL +
++                '          (rex::chrono::Clock::QueryHostTickCount() - nx_wait_start) * 1000000000ull / freq;' + NL +
++                '    }' + NL)
++# gh 0.118: Switch only (0.112-0.117 had it unguarded: the Linux and Windows libraries did not link or load).
++NX_WAIT_KIND = '#if REX_PLATFORM_SWITCH' + NL + NX_WAIT_KIND_OLD + '#endif' + NL
++edit('src/graphics/command_processor.cpp', [(NX_WAIT_NS + NX_WAIT_KIND_OLD + NX_WAIT_LOG, NX_WAIT_NS + NX_WAIT_KIND + NX_WAIT_LOG)], must=False)
++edit('src/graphics/command_processor.cpp', [(NX_WAIT_NS + NX_WAIT_LOG, NX_WAIT_NS + NX_WAIT_KIND + NX_WAIT_LOG)], must=False)
++
+ # --- WAIT_REG_MEM statistics (Switch): how often the command processor polls a guest value and how
+ # long it sleeps for it (the game's vblank/fence waits go through here). switch_nx.cpp prints them.
+ edit('src/graphics/command_processor.cpp', [
+@@ -1019,7 +1046,7 @@ edit('src/graphics/command_processor.cpp', [
+      '          // The blind sleep per poll capped at 1 ms (the asked value is counted above): the' + NL +
+      '          // vblank worker and the guest callback pace the frame, not this sleep.' + NL +
+      '          const uint64_t nx_t0 = rex::chrono::Clock::QueryHostTickCount();' + NL +
+-     '          rex::thread::Sleep(std::chrono::milliseconds(1));' + NL +
++     NX_POLL_SLEEP +
+      '          rex_nx_wait_slept_ticks += rex::chrono::Clock::QueryHostTickCount() - nx_t0;' + NL +
+      '#else' + NL +
+      '          rex::thread::Sleep(std::chrono::milliseconds(wait / 0x100));' + NL +
+@@ -1171,6 +1198,7 @@ edit('src/graphics/command_processor.cpp', [
+      '  {' + NL +
+      '    const uint64_t freq = rex::chrono::Clock::QueryHostTickFrequency();' + NL +
+      '    if (freq) cp_stats.wait_poll_ns += (rex::chrono::Clock::QueryHostTickCount() - nx_wait_start) * 1000000000ull / freq;' + NL +
++     NX_WAIT_KIND +
+      '    if (nx_log_this && freq) {' + NL +
+      '      REXGPU_INFO("  ... satisfied after {} ms", (rex::chrono::Clock::QueryHostTickCount() - nx_wait_start) * 1000 / freq);' + NL +
+      '    }' + NL +
+@@ -1347,3 +1375,12 @@ for f in ('src/graphics/vulkan/render_target_cache.cpp', 'src/graphics/vulkan/te
+     edit(f, [('#include <rex/graphics/vulkan/' + f.split('/')[-1].replace('.cpp', '.h') + '>' + NL,
+               '#include <rex/graphics/vulkan/' + f.split('/')[-1].replace('.cpp', '.h') + '>' + NL + '#include <atomic>' + NL)], must=False)
+ print('changed (27):', *changed, sep=NL + '  ')
++
++# --- Swap counter for the clock governor (switch_nx.cpp govern(): frames lost in the last second). A separate edit on the
++# FPS edit's result, so a rerun finds both texts. The asm label keeps the plain C symbol from inside a namespace. ---
++edit('src/graphics/command_processor.cpp', [
++    ('      nx_frames++;' + NL,
++     '      nx_frames++;' + NL +
++     '      extern volatile uint64_t rex_nx_swaps __asm__("rex_nx_swaps");  // switch_nx.cpp' + NL +
++     '      rex_nx_swaps = rex_nx_swaps + 1;' + NL),
++])
 diff --git b/tools/xenos2glsl.py a/tools/xenos2glsl.py
 index 53b2e0d..c9395f5 100644
 --- b/tools/xenos2glsl.py

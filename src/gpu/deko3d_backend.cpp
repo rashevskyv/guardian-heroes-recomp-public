@@ -1906,7 +1906,9 @@ class Deko3dCommandProcessor : public CommandProcessor {
     uint32_t base = info.memory.base_address;
     // TextureInfo keeps the fetch constant's fields: the size minus one.
     HostImage* img = GuestImage(f, base, info.width + 1, info.height + 1, format, false);
-    if (!img) return nullptr;
+    // gh: with the pool full GuestImage returns the old image of another size: an upload into a smaller one would write
+    // outside it.
+    if (!img || img->width < info.width + 1 || img->height < info.height + 1) return nullptr;
     if (img->checked_serial == serial_) return img;  // already checked for this draw
     img->checked_serial = serial_;
     // Never filled, or written by the guest (or a file read) after the upload / resolve that filled it.

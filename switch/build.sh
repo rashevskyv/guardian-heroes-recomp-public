@@ -61,6 +61,7 @@ python3 "$SRC/tools/nro_nacp.py" "$BUILD/gh.nro" "$VERSION"
 # shaders as DKSH next to the NRO in $BUILD/stage/ (switch/eden-deko3d.ps1 copies it to Eden's SD,
 # deploy.sh to the console). The game's shaders come from the trace backend's --dump_shaders
 # directory ($GH_SHADER_DUMPS, default /root/gh/shaders_trace) through tools/xenos2glsl.py + uam.
+# A run dumps only what it draws: tools/mrg_shaders.py adds the rest of the game's pixel shaders (once per directory).
 STAGE=$BUILD/stage
 rm -rf "$STAGE"
 mkdir -p "$STAGE/shaders"

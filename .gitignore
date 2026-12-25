@@ -8,6 +8,9 @@ build/
 *.elf
 *.log
 *.dksh
+*.apk
+*.idsig
+*.keystore
 __pycache__/
 mods/
 switch/logs/

@@ -26,6 +26,24 @@ def rw(rel, fn):
         print('changed:', rel)
 
 
+# Codegen: PPC sync/lwsync/eieio emitted nothing ("x86 has strong ordering"). Wrong on ARM, and on x86 the compiler may
+# still reorder across them. Same edit as cvhd-recomp switch/sdk-edits.py; skipped if a cvhd sync brings it first.
+def barriers(s):
+    if '__atomic_thread_fence' in s:
+        return s
+    for comment, order in (
+            ('  // Memory barrier, x86 has strong ordering so this is a no-op', '__ATOMIC_SEQ_CST'),
+            ('  // Lightweight memory barrier, x86 has strong ordering so this is a no-op', '__ATOMIC_ACQ_REL'),
+            ('  // Enforce in-order execution of I/O, x86 has strong ordering so this is a no-op', '__ATOMIC_RELEASE')):
+        old = comment + NL + '  (void)ctx;' + NL
+        assert s.count(old) == 1, 'system.cpp barrier anchor: ' + comment
+        s = s.replace(old, '  ctx.println("\\t__atomic_thread_fence(' + order + ');");' + NL)
+    return s
+
+
+rw('src/codegen/builders/system.cpp', barriers)
+
+
 def header(s):
     if 'GetStateRaw' in s:
         return s

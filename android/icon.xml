@@ -1,0 +1,7 @@
+<!-- Launcher icon: a plain shield, drawn for this port (not the game's art). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#1F2A44" android:pathData="M0,0h108v108h-108z" />
+    <path android:fillColor="#E0C23A" android:pathData="M54,20 L82,30 V54 C82,72 70,83 54,90 C38,83 26,72 26,54 V30 Z" />
+    <path android:fillColor="#B8322A" android:pathData="M54,28 L75,35.5 V54 C75,67.5 66,76 54,82 C42,76 33,67.5 33,54 V35.5 Z" />
+</vector>
